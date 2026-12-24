@@ -1,0 +1,9 @@
+/* Cores compartilhadas entre a biblioteca e o player */
+:root, [data-accent="ambar"] { --accent: #ffa22b; --accent-2: #ff7a1a; --accent-soft: rgba(255, 162, 43, 0.18); --on-accent: #2a1400; }
+[data-accent="azul"] { --accent: #4aa3ff; --accent-2: #1677f2; --accent-soft: rgba(74, 163, 255, 0.2); --on-accent: #00142e; }
+[data-accent="verde"] { --accent: #4fd18b; --accent-2: #20ab63; --accent-soft: rgba(79, 209, 139, 0.18); --on-accent: #00210f; }
+[data-accent="rosa"] { --accent: #ff7ab0; --accent-2: #f0428a; --accent-soft: rgba(255, 122, 176, 0.18); --on-accent: #33001a; }
+[data-accent="roxo"] { --accent: #b18cff; --accent-2: #8a5bf5; --accent-soft: rgba(177, 140, 255, 0.2); --on-accent: #16003f; }
+[data-accent="vermelho"] { --accent: #ff6b60; --accent-2: #ec3b30; --accent-soft: rgba(255, 107, 96, 0.2); --on-accent: #2e0300; }
+[data-accent="grafite"] { --accent: #d9dce2; --accent-2: #a9aeb8; --accent-soft: rgba(217, 220, 226, 0.16); --on-accent: #14161a; }
+:root, [data-accent] { --accent-grad: linear-gradient(180deg, var(--accent), var(--accent-2)); }

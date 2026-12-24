@@ -24,8 +24,13 @@ const BUNDLE_VERSION = 2;
 const TRT_PART_SIZES = [2147483647, 464467988];
 
 // Chave interna -> nome do modelo no vs-mlrt
-const MODELS = { fast: 'v4_22_lite', balanced: 'v4_25_lite', quality: 'v4_26' };
-const PAD = { fast: 32, balanced: 32, quality: 64 };
+// Um modelo só: o 4.25 lite (antigo "equilibrado") estoura em 16 bits e entrega quadros vazios (tela
+// verde); o 4.22 lite não é mais rápido que o 4.26 nesta placa. Medido em dez/2026.
+const MODELS = { quality: 'v4_26' };
+const MODEL = 'quality';
+// Motor extra para vídeos mais largos que 1920 ou mais altos que 1088 (ultrawide e 1440p nativos).
+const WIDE = '-wide';
+const baseModel = (key) => String(key).replace(WIDE, '');
 
 function bundleDir() { return path.join(resourcesDir(), 'vs', 'rtx'); }
 function baseDir() { return path.join(asciiWorkDir(), 'rtx'); }
@@ -138,7 +143,7 @@ class RtxEngine extends EventEmitter {
       this._progress('Motor RTX instalado.', 90);
       this.busy = null;
       // 5) otimiza o modelo padrão já agora
-      await this.ensureEngine('balanced');
+      await this.ensureEngine(MODEL);
       this._progress('Pronto!', 100, true);
       return this.status();
     } catch (err) {
@@ -280,13 +285,16 @@ class RtxEngine extends EventEmitter {
 
   // ---------- motores (um por modelo; aceita qualquer resolução até 1920x1088) ----------
   ensureEngine(modelKey) {
-    if (!MODELS[modelKey]) modelKey = 'balanced';
+    if (!MODELS[baseModel(modelKey)]) modelKey = MODEL;
     if (this.engineReady(modelKey)) return Promise.resolve(this.state.engines[modelKey]);
     if (this.builds.has(modelKey)) return this.builds.get(modelKey);
     const p = (async () => {
       this.emit('build', { model: modelKey, phase: 'start' });
       this._progress(`Otimizando a IA para sua placa (${labelOf(modelKey)}) — só na primeira vez, leva de 3 a 8 minutos…`, 92);
-      const r = await this._runTool(['build', MODELS[modelKey]], 25 * 60000);
+      // O app pode ter sido atualizado depois da instalação do motor.
+      for (const f of ['vsmlrt.py', 'rtx_tool.py']) fs.copyFileSync(path.join(bundleDir(), f), path.join(baseDir(), f));
+      const r = await this._runTool(['build', MODELS[baseModel(modelKey)], ...(modelKey.endsWith(WIDE) ? ['wide'] : [])], 25 * 60000);
+      if (!r.ok && this._aborted === modelKey) { this._aborted = null; this.emit('build', { model: modelKey, phase: 'error' }); throw new Error('Interrompido para o vídeo tocar liso.'); }
       if (!r.ok) {
         this.state.engines[modelKey] = { ok: false, error: r.error, at: Date.now() };
         this.state.lastError = r.error;
@@ -304,6 +312,11 @@ class RtxEngine extends EventEmitter {
     return p;
   }
 
+  // Um vídeo vai abrir: para o preparo do motor ultrawide, que disputaria a placa. Recomeça depois.
+  abortWide() {
+    for (const key of this.builds.keys()) if (key.endsWith(WIDE) && this._tool) { this._aborted = key; try { this._tool.kill(); } catch (_) { /* ok */ } }
+  }
+
   engineInfo(modelKey) { return (this.state.engines || {})[modelKey] || null; }
 
   _runTool(args, timeoutMs) {
@@ -319,6 +332,7 @@ class RtxEngine extends EventEmitter {
       };
       delete env.PYTHONHOME; delete env.PYTHONPATH;
       const child = spawn(py, [path.join(baseDir(), 'rtx_tool.py'), args[0], baseDir(), ...args.slice(1)], { windowsHide: true, env, cwd: baseDir() });
+      this._tool = child;
       let out = '';
       let err = '';
       child.stdout.on('data', (d) => { out += d; });
@@ -350,7 +364,7 @@ class RtxEngine extends EventEmitter {
   }
 }
 
-function labelOf(k) { return { fast: 'modelo rápido', balanced: 'modelo equilibrado', quality: 'modelo de qualidade' }[k] || k; }
+function labelOf(k) { return String(k).endsWith(WIDE) ? 'vídeos ultrawide' : 'RIFE 4.26'; }
 
 function friendlyError(text) {
   const t = String(text || '');
@@ -363,22 +377,80 @@ function friendlyError(text) {
 }
 
 /**
+ * Quantos megapixels a IA pode processar por quadro mantendo `fps` com folga, segundo a velocidade medida
+ * nesta placa. O tempo por quadro cresce em linha reta com a área: t = a + b × megapixels.
+ */
+const HEADROOM = 1.4; // sobra para decodificar, ampliar (RTX VSR) e exibir
+function budgetMP(info, fps) {
+  const pts = Object.entries((info && info.fps) || {}).map(([k, v]) => { const [w, h] = k.split('x').map(Number); return { mp: (w * h) / 1e6, t: 1000 / v }; })
+    .filter((p) => p.mp > 0 && Number.isFinite(p.t)).sort((x, y) => x.mp - y.mp);
+  if (pts.length < 2) return Infinity;
+  const p0 = pts[0], p1 = pts[pts.length - 1];
+  const b = (p1.t - p0.t) / (p1.mp - p0.mp);
+  if (!(b > 0)) return Infinity;
+  return (1000 / (fps * HEADROOM) - (p0.t - b * p0.mp)) / b;
+}
+
+/**
+ * FPS que o vídeo vai ter de fato. Prefere um múltiplo exato do original quando fica perto do pedido e
+ * cabe no monitor (25 -> 125 em vez de 120): o movimento sai uniforme e a IA cria menos quadros.
+ */
+function smoothTarget(src, target, hz) {
+  if (!(src > 1)) return target;
+  const n = Math.round(target / src);
+  const exact = src * n;
+  if (n < 2 || Math.abs(exact / target - 1) > 0.05) return target;
+  return exact > target * 1.003 && hz && exact > hz + 1 ? target : Math.round(exact * 1000) / 1000;
+}
+
+/**
+ * Peso real para a placa: de tudo que sai, só os quadros que não existem no original passam pela IA.
+ * A medição foi feita com 24 -> 60 (4 criados a cada 5), então esse caso vale 1.
+ */
+function aiLoad(src, target) {
+  if (!(src > 1)) return 1.25;
+  const s = Math.round(src), t = Math.round(target);
+  const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+  return (1 - gcd(s, t) / t) / 0.8;
+}
+
+/**
+ * O motor ultrawide só vale a pena na resolução cheia: em tamanhos menores ele quase não fica mais
+ * rápido (medido), e aí o motor comum entrega mais resolução para o mesmo FPS.
+ */
+function wideFits(info, w, h, fps, spare = 1) {
+  const v = info && info.fps && info.fps['2560x1080'];
+  if (!v || w > 2560 || h > 1440) return false;
+  return v * Math.min(1, (2560 * 1080) / (w * h)) * spare >= fps * HEADROOM;
+}
+
+// Antes de gastar minutos preparando o motor ultrawide: ele caberia, pela medida do motor comum?
+function wideWorth(info, w, h, fps) {
+  const v = info && info.fps && info.fps['1920x1080'];
+  return !!v && w <= 2560 && h <= 1440 && v * ((1920 * 1080) / (w * h)) >= fps * HEADROOM * 0.95;
+}
+
+/**
  * Dimensões de processamento para a IA.
  * res: 'auto' | 'native' | '1080' | '720'
- * Para o motor RTX o limite é 1920x1080 (o motor é otimizado até 1920x1088).
+ * opts: { wide, budget (megapixels) }. O motor RTX comum vai até 1920x1088; o "wide", até 2560x1440.
  */
-function processDims(w, h, res, engine) {
+function processDims(w, h, res, engine, opts = {}) {
   if (!w || !h) return null;
-  let limitH = Infinity;
-  if (res === '1080') limitH = 1080;
-  if (res === '720') limitH = 720;
-  if (res === 'auto' && h > 1080) limitH = 1080;
-  let s = Math.min(1, limitH / h);
-  if (engine === 'rtx') s = Math.min(s, 1920 / w, 1080 / h);
-  if (s >= 0.999) return { w, h, scaled: false };
-  const nw = Math.max(64, Math.round((w * s) / 2) * 2);
-  const nh = Math.max(64, Math.round((h * s) / 2) * 2);
+  let s = 1;
+  if (res === '1080') s = Math.min(s, 1080 / h);
+  if (res === '720') s = Math.min(s, 720 / h);
+  if (res === 'auto') {
+    if (engine !== 'rtx' && h > 1080) s = Math.min(s, 1080 / h);
+    // Nunca abaixo de 0,6 MP: dali para baixo a imagem perde detalhe demais.
+    if (opts.budget != null && opts.budget !== Infinity) s = Math.min(s, Math.sqrt((Math.max(0.6, opts.budget) * 1e6) / (w * h)));
+  }
+  if (engine === 'rtx') s = Math.min(s, (opts.wide ? 2560 : 1920) / w, (opts.wide ? 1440 : 1088) / h);
+  // Reduzir só um pouquinho borra a imagem sem aliviar a placa.
+  if (s >= 0.97 && (engine !== 'rtx' || (w <= (opts.wide ? 2560 : 1920) && h <= (opts.wide ? 1440 : 1088)))) return { w, h, scaled: false };
+  const nw = Math.max(64, Math.round((w * s) / 8) * 8);
+  const nh = Math.max(64, Math.round((h * s) / 8) * 8);
   return { w: nw, h: nh, scaled: true };
 }
 
-module.exports = { RtxEngine, MODELS, PAD, processDims, TRT_RTX_URL, friendlyError };
+module.exports = { RtxEngine, MODELS, MODEL, WIDE, smoothTarget, aiLoad, budgetMP, wideFits, wideWorth, processDims, TRT_RTX_URL, friendlyError };

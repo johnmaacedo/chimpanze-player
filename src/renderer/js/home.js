@@ -46,6 +46,7 @@
         front.classList.remove('show'); front.classList.add('hide');
         [front, back] = [back, front];
       }
+      App.setAmbient(a.poster || url);
       const m = item.meta || {};
       const title = App.titleOf(item);
       const resume = App.resumeInfo(item);

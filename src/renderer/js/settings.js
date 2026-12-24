@@ -5,6 +5,7 @@
   App.views = App.views || {};
 
   const SECTIONS = [
+    ['look', 'Aparência'],
     ['library', 'Biblioteca'],
     ['metadata', 'Capas e informações'],
     ['player', 'Reprodução'],
@@ -42,7 +43,6 @@
     const body = h('div');
     const bar = h('div', { class: 'dl-bar', style: { margin: '14px 0 8px' }, hidden: true }, h('i', { style: { width: '0%' } }));
     const progText = h('div', { class: 'hint', hidden: true });
-    const MODEL_LABEL = { fast: 'Rápido', balanced: 'Equilibrado', quality: 'Qualidade' };
 
     async function refresh() {
       let st;
@@ -57,12 +57,12 @@
       } else if (st.installed) {
         rows.push(h('p', { class: 'sub' }, `TensorRT ativo${st.device ? ' na ' + st.device : ''}. Cada modelo é otimizado para a sua placa uma única vez.`));
         const kv = h('div', { class: 'kv' });
-        for (const k of ['fast', 'balanced', 'quality']) {
+        for (const k of ['quality']) {
           const e = st.engines[k];
           const txt = e && e.ok
             ? `Pronto${e.fps && e.fps['1920x1080'] ? ` · ~${Math.round(e.fps['1920x1080'])} quadros/s em 1080p` : ''}${e.fp16 === false ? ' · FP32' : ' · FP16'}`
             : e && e.error ? 'Falhou: ' + e.error : 'Ainda não otimizado';
-          kv.append(h('div', { class: 'k' }, `Modelo ${MODEL_LABEL[k]}`), h('div', null, txt,
+          kv.append(h('div', { class: 'k' }, 'IA (RIFE 4.26)'), h('div', null, txt,
             !(e && e.ok) ? h('button', { class: 'btn btn-xs btn-ghost', style: { marginLeft: '8px' }, disabled: !!st.busy, onclick: () => { window.chimp.rtx.build(k); App.toast('Otimizando… acompanhe o progresso aqui.', 'info'); } }, 'Otimizar agora') : null));
         }
         rows.push(kv);
@@ -73,7 +73,7 @@
             await window.chimp.rtx.uninstall(); refresh();
           } }, icon('trash'), 'Remover')));
       } else {
-        rows.push(h('p', { class: 'sub' }, 'Gera os quadros extras (RIFE) nos Tensor Cores da sua RTX para os vídeos rodarem a 60 FPS. Na primeira vez que o app abre, ele prepara tudo sozinho: baixa o TensorRT da NVIDIA (≈2,5 GB) e otimiza a IA para a sua placa. Você pode usar o app enquanto isso; os botões abaixo só são necessários se algo falhar.'));
+        rows.push(h('p', { class: 'sub' }, 'Gera os quadros extras (RIFE) nos Tensor Cores da sua RTX para os vídeos rodarem de 60 a 144 FPS. Na primeira vez que o app abre, ele prepara tudo sozinho: baixa o TensorRT da NVIDIA (≈2,5 GB) e otimiza a IA para a sua placa. Você pode usar o app enquanto isso; os botões abaixo só são necessários se algo falhar.'));
         if (st.lastError) rows.push(h('div', { class: 'status-note' }, icon('info'), st.lastError));
         rows.push(h('div', { class: 'hero-actions' },
           h('button', { class: 'btn btn-sm btn-accent', disabled: !!st.busy, onclick: () => { window.chimp.rtx.install(); bar.hidden = false; progText.hidden = false; progText.textContent = 'Iniciando…'; } }, icon('download'), 'Instalar motor RTX'),
@@ -112,6 +112,25 @@
   }
 
   const builders = {
+    look() {
+      const u = App.state.settings.ui;
+      const set = async (patch) => { await save({ ui: patch }); App.applyLook(); };
+      const pick = (cls, opts, key, draw) => h('div', { class: cls }, opts.map((o) => h('button', {
+        ...draw(o), onclick: (e) => { const b = e.currentTarget; [...b.parentNode.children].forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', x === b); }); set({ [key]: o[0] }); },
+      }, cls === 'themes' ? [h('i', { style: { background: o[2], '--c2': o[3] } }), o[1]] : null)));
+      const themes = pick('themes', [['escuro', 'Escuro', '#101013', '#2b2b31'], ['preto', 'Preto puro', '#000', '#1c1c1f'], ['claro', 'Claro', '#f5f5f7', '#fff']], 'theme', (o) => ({ class: `theme-opt${u.theme === o[0] ? ' on' : ''}`, 'aria-pressed': u.theme === o[0] }));
+      const accents = pick('swatches', [['ambar', 'Âmbar'], ['azul', 'Azul'], ['verde', 'Verde'], ['rosa', 'Rosa'], ['roxo', 'Roxo'], ['vermelho', 'Vermelho'], ['grafite', 'Grafite']], 'accent', (o) => ({ class: `swatch${u.accent === o[0] ? ' on' : ''}`, title: o[1], 'aria-label': o[1], 'aria-pressed': u.accent === o[0], 'data-accent': o[0] }));
+      return [
+        h('div', { class: 'panel' }, h('h3', null, 'Tema'), h('p', { class: 'sub' }, 'Preto puro economiza energia e fica perfeito em telas OLED.'), themes),
+        h('div', { class: 'panel' }, h('h3', null, 'Cor de destaque'), h('p', { class: 'sub' }, 'Aparece nos botões, barras de progresso e também nos controles do player.'), accents),
+        h('div', { class: 'panel' }, h('h3', null, 'Biblioteca'),
+          h('div', { style: { height: '10px' } }),
+          field('Tamanho das capas', h('div', null, App.seg([['p', 'Pequenas'], ['m', 'Médias'], ['g', 'Grandes']], u.posterSize, (v) => set({ posterSize: v })))),
+          App.toggleRow('Fundo que acompanha a capa', 'As cores do título em destaque se espalham pelo fundo da tela.', u.ambient !== false, (v) => set({ ambient: v })),
+          App.toggleRow('Trocar o destaque do início sozinho', 'Passa para o próximo título a cada 11 segundos.', u.heroAutoplay !== false, (v) => set({ heroAutoplay: v }))),
+      ];
+    },
+
     library() {
       const s = App.state;
       const list = h('div', { class: 'folder-list' }, s.library.folders.map((f) => h('div', { class: 'folder-item' }, icon('folder'), h('div', { class: 'p', title: f }, f),
@@ -208,13 +227,14 @@
       const v = App.state.settings.video;
       const set = (patch) => save({ video: patch }, 'Padrão de imagem salvo.');
       return [rtxPanel(), h('div', { class: 'panel' }, h('h3', null, 'Padrão de imagem para todos os vídeos'),
-        h('p', { class: 'sub' }, 'Estes são os valores iniciais. Durante a reprodução, abra o painel “Imagem” (tecla E) para ajustar tudo ao vivo — e salvar por série, se quiser.'),
+        h('p', { class: 'sub' }, 'Estes são os valores iniciais. Durante a reprodução, clique com o botão direito no vídeo para ajustar tudo ao vivo.'),
         field('Upscale com IA', select([['none', 'Desligado'], ['rtx', 'NVIDIA RTX Video Super Resolution'], ['anime4k-a', 'Anime4K — Restaurar (fontes 1080p)'], ['anime4k-b', 'Anime4K — Suave (fontes 720p)'], ['anime4k-c', 'Anime4K — Limpar ruído (fontes SD)']], v.upscaler, (x) => set({ upscaler: x })),
           'RTX VSR só atua quando o vídeo tem resolução menor que a tela (ex.: 720p numa tela 1080p).'),
-        field('Fluidez (FPS)', select([['rife', '60 FPS — IA gera os quadros na RTX (recomendado)'], ['off', 'Original (sem interpolação)']], v.motion, (x) => set({ motion: x }))),
+        field('Fluidez (FPS)', select([['off', 'Original (sem IA)'], ['60', '60 FPS'], ['90', '90 FPS'], ['120', '120 FPS'], ['144', '144 FPS']], v.motion === 'off' ? 'off' : v.targetFps, (x) => set(x === 'off' ? { motion: 'off' } : { motion: 'rife', targetFps: Number(x) })),
+          'Escolha um número que o seu monitor alcance. Quanto mais alto, menor a resolução em que a IA trabalha; o ajuste é automático.'),
         field('Motor da IA', select([['auto', 'Automático (RTX)'], ['rtx', 'RTX — TensorRT nos Tensor Cores'], ['vulkan', 'Vulkan — outras placas (pode travar)']], v.aiEngine, (x) => set({ aiEngine: x }))),
-        field('Modelo RIFE', select([['fast', 'Rápido (RIFE 4.6)'], ['balanced', 'Equilibrado (RIFE 4.22 lite)'], ['quality', 'Qualidade (RIFE 4.26)']], v.rifeModel, (x) => set({ rifeModel: x }))),
-        field('Resolução da IA', select([['auto', 'Automática (até 1080p)'], ['native', 'Nativa do vídeo'], ['1080', '1080p'], ['720', '720p (mais leve)']], v.aiRes, (x) => set({ aiRes: x })),
+        v.aiEngine === 'vulkan' ? field('Modelo RIFE', select([['balanced', 'Equilibrado (recomendado)'], ['quality', 'Qualidade (mais pesado)']], v.rifeModel === 'quality' ? 'quality' : 'balanced', (x) => set({ rifeModel: x }))) : null,
+        field('Resolução da IA', select([['auto', 'Automática (a maior que a placa sustenta)'], ['native', 'Nativa do vídeo'], ['1080', '1080p'], ['720', '720p (mais leve)']], v.aiRes, (x) => set({ aiRes: x })),
           'A IA cria os quadros nessa resolução; a imagem final continua sendo ampliada para a tela.'),
         App.toggleRow('Auto-ajuste contra travadas', 'Se o vídeo começar a perder quadros, reduz a carga da IA automaticamente (só na sessão atual).', v.aiAdaptive !== false, (x) => set({ aiAdaptive: x })),
         App.toggleRow('Remover faixas (debanding)', 'Suaviza degradês com “escadinhas”, comum em streaming e animes.', v.deband, (x) => set({ deband: x })),
@@ -300,7 +320,7 @@
       h('div', { class: 'panel' }, h('h3', null, 'Atalhos do player'),
         h('div', { class: 'kv' }, ...[
           ['Espaço / K', 'Reproduzir / pausar'], ['← / →', 'Voltar / avançar'], ['↑ / ↓', 'Volume'], ['F ou duplo clique', 'Tela cheia'],
-          ['M', 'Mudo'], ['E', 'Painel de imagem e IA'], ['S / A', 'Trocar legenda / áudio'], ['N', 'Próximo episódio'], ['I', 'Estatísticas (GPU, FPS)'],
+          ['Botão direito', 'Todos os ajustes'], ['M', 'Mudo'], ['E', 'Imagem e IA'], ['S / A', 'Trocar legenda / áudio'], ['N', 'Próximo episódio'], ['I', 'Estatísticas (GPU, FPS)'],
           [', / .', 'Quadro anterior / próximo (pausado)'], ['[ / ]', 'Velocidade'], ['P', 'Captura de tela'], ['Esc', 'Sair da tela cheia / fechar'],
         ].flatMap(([k, v]) => [h('div', { class: 'k' }, k), h('div', null, v)]))),
       h('div', { class: 'panel' }, h('h3', null, 'Componentes de código aberto'),

@@ -4,76 +4,81 @@
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' chimp-img: data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
   <title>Chimpanzé Player</title>
+  <link rel="stylesheet" href="theme.css">
   <link rel="stylesheet" href="overlay.css">
 </head>
 <body class="show-ui">
   <div id="hit"></div>
+  <div class="shade top"></div>
+  <div class="shade bottom"></div>
 
-  <div id="top" class="chrome">
-    <button class="cbtn" id="btn-back" title="Voltar à biblioteca (Esc)"><svg viewBox="0 0 24 24"><path d="M15.4 4.6 8 12l7.4 7.4-1.4 1.4L5.2 12 14 3.2l1.4 1.4Z"/></svg></button>
-    <div class="titles">
-      <div id="t-title"></div>
-      <div id="t-sub"></div>
-    </div>
+  <header id="top" class="chrome">
+    <button class="round" id="btn-back" title="Voltar à biblioteca (Esc)" aria-label="Voltar à biblioteca"><svg viewBox="0 0 24 24"><path d="M15.4 4.6 8 12l7.4 7.4-1.4 1.4L5.2 12 14 3.2l1.4 1.4Z"/></svg></button>
+    <div class="titles"><div id="t-title"></div><div id="t-sub"></div></div>
     <div class="spacer"></div>
     <div id="badges"></div>
     <div class="wctl" id="wctl">
-      <button class="wbtn" data-w="minimize" title="Minimizar"><svg viewBox="0 0 12 12"><rect x="2" y="5.5" width="8" height="1" fill="currentColor"/></svg></button>
-      <button class="wbtn" data-w="maximize" title="Maximizar"><svg viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7" fill="none" stroke="currentColor"/></svg></button>
-      <button class="wbtn close" data-w="close" title="Fechar"><svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.1"/></svg></button>
+      <button class="wbtn" data-w="minimize" title="Minimizar" aria-label="Minimizar"><svg viewBox="0 0 12 12"><rect x="2" y="5.5" width="8" height="1"/></svg></button>
+      <button class="wbtn" data-w="maximize" title="Maximizar" aria-label="Maximizar"><svg viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7" rx="1" fill="none" stroke="currentColor"/></svg></button>
+      <button class="wbtn close" data-w="close" title="Fechar" aria-label="Fechar"><svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.1"/></svg></button>
     </div>
-  </div>
+  </header>
 
   <div id="center">
     <div id="buffer" hidden><div class="ring"></div><div id="buffer-text">Carregando…</div></div>
     <div id="flash"></div>
   </div>
+  <div id="hud" aria-live="polite"></div>
 
-  <button id="skip-next" class="skip-next" hidden>Próximo episódio <svg viewBox="0 0 24 24"><path d="m8.6 19.4 7.4-7.4-7.4-7.4L10 3.2 18.8 12 10 20.8l-1.4-1.4Z"/></svg></button>
+  <button id="skip-next" class="skip-next" hidden>Próximo episódio</button>
 
-  <div id="bottom" class="chrome">
-    <div id="seek">
-      <div id="seek-track">
-        <div id="seek-buffer"></div>
-        <div id="seek-chapters"></div>
-        <div id="seek-played"></div>
+  <section id="dock" class="chrome glass">
+    <div class="line">
+      <span id="t-cur" class="t">0:00</span>
+      <div id="seek">
+        <div id="seek-track">
+          <div id="seek-buffer"></div>
+          <div id="seek-played"></div>
+          <div id="seek-chapters"></div>
+        </div>
         <div id="seek-thumb"></div>
+        <div id="seek-tip"></div>
       </div>
-      <div id="seek-tip"></div>
+      <button id="t-dur" class="t" title="Alternar entre tempo restante e duração">0:00</button>
     </div>
     <div class="controls">
-      <div class="left">
-        <button class="cbtn big" id="btn-play" title="Reproduzir / pausar (Espaço)"></button>
-        <button class="cbtn" id="btn-rew" title="Voltar"><svg viewBox="0 0 24 24"><path d="M12 5V2L7 6l5 4V7a5 5 0 1 1-5 5H5a7 7 0 1 0 7-7Z"/></svg><span class="skipnum" id="rew-n">10</span></button>
-        <button class="cbtn" id="btn-fwd" title="Avançar"><svg viewBox="0 0 24 24" style="transform:scaleX(-1)"><path d="M12 5V2L7 6l5 4V7a5 5 0 1 1-5 5H5a7 7 0 1 0 7-7Z"/></svg><span class="skipnum" id="fwd-n">10</span></button>
-        <div class="vol">
-          <button class="cbtn" id="btn-mute" title="Mudo (M)"></button>
-          <input type="range" id="vol" min="0" max="150" step="1" value="100">
-          <span id="vol-n">100</span>
-        </div>
-        <div id="time"><span id="t-cur">0:00</span><span class="sep">/</span><span id="t-dur">0:00</span></div>
+      <div class="side">
+        <button class="cbtn" id="btn-mute" title="Mudo (M)" aria-label="Mudo"></button>
+        <input type="range" class="range" id="vol" min="0" max="150" step="1" value="100" aria-label="Volume">
+        <span id="vol-n">100</span>
       </div>
-      <div class="right">
-        <button class="cbtn" id="btn-next" title="Próximo episódio (N)" hidden><svg viewBox="0 0 24 24"><path d="M5 5.5v13a1 1 0 0 0 1.55.83L15 13.7V18h2V6h-2v4.3L6.55 4.67A1 1 0 0 0 5 5.5Z"/></svg></button>
-        <button class="cbtn" id="btn-eps" title="Episódios" hidden><svg viewBox="0 0 24 24"><path d="M4 5h16v2H4V5Zm0 6h16v2H4v-2Zm0 6h10v2H4v-2Z"/></svg></button>
-        <button class="cbtn" id="btn-tracks" title="Áudio e legendas"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3V5Zm2 2v10h14V7H5Zm2 3h4v2H7v-2Zm6 0h4v2h-4v-2Zm-6 4h7v2H7v-2Zm9 0h1v2h-1v-2Z"/></svg></button>
-        <button class="cbtn" id="btn-speed" title="Velocidade"><span id="speed-n">1×</span></button>
-        <button class="cbtn accent" id="btn-image" title="Imagem e IA (E)"><svg viewBox="0 0 24 24"><path d="M12 2l1.9 5.6L19.5 9.5l-5.6 1.9L12 17l-1.9-5.6L4.5 9.5l5.6-1.9L12 2Zm7 12 .9 2.6 2.6.9-2.6.9L19 21l-.9-2.6-2.6-.9 2.6-.9L19 14Z"/></svg></button>
-        <button class="cbtn" id="btn-stats" title="Estatísticas (I)"><svg viewBox="0 0 24 24"><path d="M4 19h16v2H4v-2Zm1-8h3v6H5v-6Zm5-6h3v12h-3V5Zm5 3h3v9h-3V8Z"/></svg></button>
-        <button class="cbtn" id="btn-fs" title="Tela cheia (F)"></button>
+      <div class="mid">
+        <button class="cbtn" id="btn-prev" title="Episódio anterior" aria-label="Episódio anterior" hidden><svg viewBox="0 0 24 24"><path d="M19 5.5v13a1 1 0 0 1-1.55.83L9 13.7V18H7V6h2v4.3l8.45-5.63A1 1 0 0 1 19 5.5Z"/></svg></button>
+        <button class="cbtn" id="btn-rew" aria-label="Voltar"><svg viewBox="0 0 24 24"><path d="M12 5V2L7 6l5 4V7a5.5 5.5 0 1 1-5.5 5.5h-2A7.5 7.5 0 1 0 12 5Z"/></svg><span class="skipnum" id="rew-n">10</span></button>
+        <button class="play" id="btn-play" title="Reproduzir ou pausar (Espaço)" aria-label="Reproduzir ou pausar"></button>
+        <button class="cbtn" id="btn-fwd" aria-label="Avançar"><svg viewBox="0 0 24 24" style="transform:scaleX(-1)"><path d="M12 5V2L7 6l5 4V7a5.5 5.5 0 1 1-5.5 5.5h-2A7.5 7.5 0 1 0 12 5Z"/></svg><span class="skipnum" id="fwd-n">10</span></button>
+        <button class="cbtn" id="btn-next" title="Próximo episódio (N)" aria-label="Próximo episódio" hidden><svg viewBox="0 0 24 24"><path d="M5 5.5v13a1 1 0 0 0 1.55.83L15 13.7V18h2V6h-2v4.3L6.55 4.67A1 1 0 0 0 5 5.5Z"/></svg></button>
+      </div>
+      <div class="side end">
+        <button class="cbtn" data-page="subs" title="Legendas (C)" aria-label="Legendas"><svg viewBox="0 0 24 24"><path d="M5 4h14a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Zm0 2a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1H5Zm1.5 6H11v2H6.5v-2Zm6.5 0h4.5v2H13v-2Z"/></svg></button>
+        <button class="cbtn" data-page="audio" title="Áudio" aria-label="Áudio"><svg viewBox="0 0 24 24"><path d="M4 10h2v4H4v-4Zm3.5-4h2v12h-2V6ZM11 3h2v18h-2V3Zm3.5 5h2v8h-2V8ZM18 10h2v4h-2v-4Z"/></svg></button>
+        <button class="cbtn" data-page="screen" title="Tela (T)" aria-label="Encaixe na tela"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3V5Zm2 2v10h14V7H5Zm2.5 5L10 9.5v5L7.500 12Zm9 0L14 14.5v-5l2.5 2.5Z"/></svg></button>
+        <button class="cbtn fps" data-page="motion" title="Fluidez por IA" aria-label="Fluidez por IA"><span id="fps-n">60</span></button>
+        <button class="cbtn" id="btn-menu" title="Todos os ajustes (botão direito no vídeo)" aria-label="Todos os ajustes"><svg viewBox="0 0 24 24"><path d="M5 10.2a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6Zm7 0a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6Zm7 0a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6Z"/></svg></button>
+        <button class="cbtn" id="btn-fs" title="Tela cheia (F)" aria-label="Tela cheia"></button>
       </div>
     </div>
-  </div>
+  </section>
 
-  <aside id="panel" class="panel" hidden>
-    <div class="panel-head"><h3 id="panel-title"></h3><button class="cbtn sm" id="panel-close" title="Fechar"><svg viewBox="0 0 24 24"><path d="M6.4 5 12 10.6 17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4-5.6-5.6L6.4 19 5 17.6l5.6-5.6L5 6.4 6.4 5Z"/></svg></button></div>
-    <div class="panel-body" id="panel-body"></div>
+  <aside id="sheet" class="glass" role="menu" hidden>
+    <div id="sheet-view"></div>
   </aside>
 
-  <div id="stats" hidden></div>
+  <div id="stats" class="glass" hidden></div>
   <div id="endcard" hidden></div>
   <div id="toasts"></div>
-  <div id="grip" title="Redimensionar"></div>
+  <div id="drop" hidden><div class="glass">Solte a legenda aqui</div></div>
+  <div id="edges"><i data-e="n"></i><i data-e="s"></i><i data-e="w"></i><i data-e="e"></i><i data-e="nw"></i><i data-e="ne"></i><i data-e="sw"></i><i data-e="se"></i></div>
 
   <script src="overlay.js"></script>
 </body>

@@ -35,7 +35,7 @@ const { QbitClient, autoConfigure, findQbitExe, VIDEO_RE } = require('./qbit');
 const { SourcesBrowser, parseMagnet } = require('./sources');
 const { prowlarrSearch, prowlarrTest } = require('./prowlarr');
 const VP = require('./video-profile');
-const { RtxEngine } = require('./rtx');
+const { RtxEngine, MODEL: RTX_MODEL } = require('./rtx');
 
 images.registerSchemePrivileges();
 nativeTheme.themeSource = 'dark';
@@ -52,6 +52,7 @@ ensureDir(userDir());
 const settingsStore = new JsonStore(userDir('settings.json'), DEFAULT_SETTINGS);
 const libraryStore = new JsonStore(userDir('library.json'), { folders: [], items: {}, overrides: {}, lastScan: 0 });
 const progressStore = new JsonStore(userDir('progress.json'), {});
+const mediaStore = new JsonStore(userDir('media-prefs.json'), {}); // legendas externas e sincronia por arquivo
 
 const settings = () => settingsStore.get();
 const saveSettings = () => settingsStore.save();
@@ -117,7 +118,7 @@ function createMainWindow() {
     height: Math.min(1000, Math.round(disp.height * 0.88)),
     minWidth: 960, minHeight: 600,
     frame: false,
-    backgroundColor: '#0b0806',
+    backgroundColor: { claro: '#f5f5f7', preto: '#000000' }[settings().ui.theme] || '#101013',
     show: false,
     title: 'Chimpanzé Player',
     icon: iconPath,
@@ -141,7 +142,24 @@ function createMainWindow() {
 }
 
 // ---------- reprodução ----------
+// Motor extra para vídeos ultrawide: preparado só com o player fechado, para não disputar a placa.
+const wideWanted = new Set();
+let wideTimer = null;
+function buildWideWhenIdle() {
+  clearTimeout(wideTimer);
+  if (!wideWanted.size || quitting) return;
+  wideTimer = setTimeout(() => {
+    const key = [...wideWanted][0];
+    if (player || quitting || !rtx.installed()) return;
+    if (rtx.engineReady(key)) { wideWanted.delete(key); buildWideWhenIdle(); return; }
+    rtx.ensureEngine(key).then(() => { wideWanted.delete(key); send('notice', { text: 'IA pronta para vídeos ultrawide em resolução cheia.', level: 'ok' }); buildWideWhenIdle(); })
+      .catch((e) => console.error('[rtx] ultrawide', e.message));
+  }, 15000);
+}
+
 async function startPlayback(req) {
+  clearTimeout(wideTimer);
+  rtx.abortWide();
   if (player) { try { player.close(); } catch (_) { /* ok */ } player = null; }
   sources.hide();
   const session = new PlayerSession({
@@ -149,14 +167,20 @@ async function startPlayback(req) {
     progress: () => progressStore.get(),
     saveProgress: () => { progressStore.save(1000); send('progress:updated', progressStore.get()); },
     library,
+    media: () => mediaStore.get(),
+    saveMedia: () => mediaStore.save(600),
     hasNvidia: () => hasNvidia,
     rtx,
+    prepareWide: (key) => { wideWanted.add(key); },
     iconPath,
     icoPath,
     notice: (text, level) => send('notice', { text, level }),
     onClosed: (s) => {
       if (player === s) player = null;
+      setTimeout(buildWideWhenIdle, 50);
       progressStore.flush();
+      mediaStore.flush();
+      send('settings:changed', settings());
       send('progress:updated', progressStore.get());
       send('player:closed', {});
       if (mainWin && !mainWin.isDestroyed()) { mainWin.show(); mainWin.focus(); }
@@ -202,6 +226,7 @@ handle('settings:set', (patch) => {
   deepMerge(settings(), patch);
   if (patch && patch.video) settings().video = VP.sanitizeVideo(settings().video);
   saveSettings();
+  if (patch.ui && player) player._sendPrefs(); // a cor de destaque muda também no player aberto
   if (patch.metadata && patch.metadata.tmdbKey) library.scan();
   return settings();
 });
@@ -446,11 +471,11 @@ async function autoSetupRtx() {
     if (process.platform !== 'win32' || !hasNvidia) return;
     const st = rtx.status();
     if (!st.supported || st.busy) return;
-    const model = (settings().video && settings().video.rifeModel) || 'balanced';
+    const model = RTX_MODEL;
     if (!st.installed) {
-      send('notice', { text: 'Preparando o motor de 60 FPS para a sua RTX (só na primeira vez). Você já pode usar o app enquanto isso.', level: 'info' });
+      send('notice', { text: 'Preparando a IA de fluidez para a sua RTX (só na primeira vez). Você já pode usar o app enquanto isso.', level: 'info' });
       await rtx.install();
-      send('notice', { text: 'Motor de 60 FPS pronto! Os vídeos já abrem com a fluidez ligada.', level: 'ok' });
+      send('notice', { text: 'IA de fluidez pronta! Os vídeos já abrem com a fluidez ligada.', level: 'ok' });
     }
     if (!rtx.engineReady(model)) await rtx.ensureEngine(model);
   } catch (e) {
@@ -482,11 +507,14 @@ app.on('window-all-closed', () => {
   app.quit();
 });
 
+let quitting = false;
 app.on('before-quit', () => {
+  quitting = true;
   try { if (player) player.close(); } catch (_) { /* ok */ }
   settingsStore.flush();
   libraryStore.flush();
   progressStore.flush();
+  mediaStore.flush();
   qbit.stopPolling();
 });
 

@@ -1,5 +1,7 @@
 'use strict';
 const { DEFAULT_VIDEO } = require('./video-profile');
+const { DEFAULT_SCREEN } = require('./screen-fit');
+const { DEFAULT_SUB } = require('./subtitles');
 
 const DEFAULT_SETTINGS = {
   firstRun: true,
@@ -17,6 +19,9 @@ const DEFAULT_SETTINGS = {
   },
   video: { ...DEFAULT_VIDEO },
   videoProfiles: {},
+  screen: { ...DEFAULT_SCREEN },
+  titleScreen: {}, // encaixe lembrado por título
+  subtitles: { ...DEFAULT_SUB },
   torrent: {
     url: 'http://127.0.0.1:8080',
     username: '',
@@ -32,7 +37,7 @@ const DEFAULT_SETTINGS = {
     adblock: true,
     sites: [],
   },
-  ui: { heroAutoplay: true },
+  ui: { heroAutoplay: true, theme: 'escuro', accent: 'ambar', ambient: true, posterSize: 'm' },
 };
 
 // Mescla profunda apenas para objetos simples (arrays são substituídos).

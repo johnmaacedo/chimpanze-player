@@ -115,6 +115,28 @@
     } catch (e) { App.toast(e.message, 'error'); }
   };
 
+  // ---------- aparência ----------
+  App.applyLook = function () {
+    const u = App.state.settings.ui;
+    const d = document.documentElement.dataset;
+    d.theme = u.theme; d.accent = u.accent; d.poster = u.posterSize; d.ambient = u.ambient === false ? 'off' : 'on';
+  };
+
+  // Fundo desfocado com as cores da capa em destaque. Troca com transição suave.
+  App.setAmbient = function (url, host) {
+    host = host || document.getElementById('ambient');
+    if (host.dataset.url === (url || '')) return;
+    host.dataset.url = url || '';
+    const old = [...host.children];
+    if (url) {
+      const layer = h('i', { style: { backgroundImage: `url("${url}")` } });
+      host.append(layer);
+      void layer.offsetWidth;
+      layer.classList.add('on');
+    }
+    old.forEach((o) => { o.classList.remove('on'); setTimeout(() => o.remove(), 1200); });
+  };
+
   // ---------- navegação ----------
   App.navigate = function (view, params = {}) {
     if (App.state.detailOpen) App.closeDetail();
@@ -132,7 +154,10 @@
     const keep = resetScroll ? 0 : root.scrollTop;
     App.stopHero && App.stopHero();
     root.replaceChildren();
+    // Só anima ao trocar de tela; atualizações da mesma tela não piscam.
+    root.classList.toggle('still', !resetScroll);
     const v = App.state.view;
+    if (v !== 'home') App.setAmbient(null);
     document.querySelectorAll('#tabs .tab').forEach((t) => t.classList.toggle('active', t.dataset.nav === v));
     try {
       if (v === 'home') App.views.home(root);
@@ -175,7 +200,7 @@
     else if (pending) txt.textContent = `Buscando capas (${pending})`;
   }
 
-  // Preparação automática do motor de 60 FPS (aparece só enquanto roda).
+  // Preparação automática do motor de fluidez (aparece só enquanto roda).
   function wireRtxPill() {
     const pill = document.getElementById('rtx-pill');
     const txt = document.getElementById('rtx-text');
@@ -185,9 +210,9 @@
     window.chimp.on('rtx:progress', (p) => {
       if (!p || p.done || p.pct < 0) return show(null);
       const pct = p.pct > 0 ? ` ${Math.round(p.pct)}%` : '';
-      show(`60 FPS: preparando${pct}`);
+      show(`IA de fluidez: preparando${pct}`);
     });
-    window.chimp.on('rtx:build', (b) => { if (b && b.phase === 'start') show('60 FPS: otimizando a IA…'); else if (b && b.phase) show(null); });
+    window.chimp.on('rtx:build', (b) => { if (b && b.phase === 'start') show('IA de fluidez: otimizando…'); else if (b && b.phase) show(null); });
   }
 
   // ---------- inicialização ----------
@@ -195,6 +220,7 @@
     try { wireRtxPill(); } catch (_) { /* ok */ }
     const s = await window.chimp.state();
     App.state.settings = s.settings;
+    App.applyLook();
     App.state.library = s.library;
     App.state.progress = s.progress || {};
     App.state.gpu = s.gpu || {};
@@ -204,6 +230,8 @@
     indexItems();
     if (s.platform !== 'win32') document.body.classList.add('not-win');
 
+    // Ajustes feitos dentro do player (FPS, tela, legendas) também mudam as Configurações.
+    window.chimp.on('settings:changed', (st) => { App.state.settings = st; App.applyLook(); });
     window.chimp.on('library:updated', (lib) => {
       const wasEmpty = !App.state.library.items.length;
       App.state.library = lib;

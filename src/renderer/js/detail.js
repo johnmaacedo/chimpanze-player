@@ -63,7 +63,7 @@
     if (imdb) parts.push(imdb);
     if (m.contentRating) parts.push(h('span', { class: 'chip' }, m.contentRating));
     parts.forEach((p, i) => { if (i) metaLine.append(h('span', { class: 'dot' })); metaLine.append(p); });
-    if ((m.genres || []).length) metaLine.append(h('span', { class: 'dot' }), h('span', null, m.genres.slice(0, 3).join(', ')));
+    if ((m.genres || []).length) metaLine.append(h('span', { class: 'genres' }, m.genres.slice(0, 3).join(', ')));
 
     let titleNode = h('h1', { class: 'detail-title' }, title);
     if (a.logo) {
@@ -100,7 +100,9 @@
     body.append(factsSection(item));
 
     const closeBtn = h('button', { class: 'btn btn-ghost btn-round detail-close', title: 'Voltar (Esc)', onclick: App.closeDetail }, icon('back'));
-    layer.replaceChildren(closeBtn, hero, body);
+    const amb = layer.querySelector('.ambient') || h('div', { class: 'ambient' });
+    layer.replaceChildren(amb, closeBtn, hero, body);
+    App.setAmbient(a.poster || bgUrl, amb);
   }
 
   // Na dúvida o app não aplica nada: mostra os candidatos com as provas de cada um.

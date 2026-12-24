@@ -5,9 +5,11 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' chimp-img: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' chimp-img:; font-src 'self' data:">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Chimpanzé Player</title>
+  <link rel="stylesheet" href="theme.css">
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
+  <div class="ambient" id="ambient"></div>
   <header id="topbar">
     <div class="brand" data-nav="home">
       <img src="assets/logo.svg" alt="" class="brand-logo">
@@ -27,7 +29,7 @@
         <svg viewBox="0 0 24 24" class="ico"><path d="M10.5 3a7.5 7.5 0 0 1 5.96 12.05l4.25 4.24-1.42 1.42-4.24-4.25A7.5 7.5 0 1 1 10.5 3Zm0 2a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11Z"/></svg>
         <input id="search-input" type="search" placeholder="Buscar na biblioteca" spellcheck="false" autocomplete="off">
       </div>
-      <div class="scan-pill" id="rtx-pill" hidden title="Preparando o motor de 60 FPS (só na primeira vez)" style="cursor:pointer"><span class="spinner"></span><span id="rtx-text">Preparando 60 FPS…</span></div>
+      <div class="scan-pill" id="rtx-pill" hidden title="Preparando a IA de fluidez (só na primeira vez)" style="cursor:pointer"><span class="spinner"></span><span id="rtx-text">Preparando a IA…</span></div>
       <div class="scan-pill" id="scan-pill" hidden><span class="spinner"></span><span id="scan-text">Atualizando…</span></div>
       <button class="icon-btn" data-nav="settings" title="Configurações">
         <svg viewBox="0 0 24 24" class="ico"><path d="M12 8.5a3.5 3.5 0 1 1 0 7 3.5 3.5 0 0 1 0-7Zm0 2a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Zm-1.7-8.5h3.4l.55 2.6c.6.22 1.15.54 1.65.93l2.53-.83 1.7 2.94-1.98 1.78a6.9 6.9 0 0 1 0 1.9l1.98 1.78-1.7 2.94-2.53-.83c-.5.39-1.05.71-1.65.93L13.7 22h-3.4l-.55-2.6a7 7 0 0 1-1.65-.93l-2.53.83-1.7-2.94 1.98-1.78a6.9 6.9 0 0 1 0-1.9L3.87 10.9l1.7-2.94 2.53.83c.5-.39 1.05-.71 1.65-.93L10.3 2Z"/></svg>

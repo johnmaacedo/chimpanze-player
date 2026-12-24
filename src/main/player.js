@@ -4,11 +4,13 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { BrowserWindow, screen, powerSaveBlocker, globalShortcut, app } = require('electron');
+const { BrowserWindow, screen, powerSaveBlocker, globalShortcut, app, dialog } = require('electron');
 const { MpvIpc } = require('./mpv-ipc');
 const { IS_WIN, mpvBinary, userDir, ensureDir, vsRuntime, asciiWorkDir } = require('./paths');
 const VP = require('./video-profile');
-const { MODELS: RTX_MODELS, processDims } = require('./rtx');
+const { MODELS: RTX_MODELS, MODEL: RTX_MODEL, WIDE, smoothTarget, aiLoad, budgetMP, wideFits, wideWorth, processDims } = require('./rtx');
+const SF = require('./screen-fit');
+const SUB = require('./subtitles');
 const W = require('./win32');
 
 const OBSERVED = [
@@ -17,7 +19,7 @@ const OBSERVED = [
   'estimated-vf-fps', 'display-fps', 'container-fps', 'hwdec-current', 'video-codec', 'frame-drop-count',
   'vo-delayed-frame-count', 'osd-dimensions', 'media-title', 'file-format', 'video-bitrate', 'audio-codec-name',
   'sub-delay', 'audio-delay', 'chapter-list', 'width', 'height', 'vo-configured', 'focused', 'video-dec-params',
-  'window-minimized',
+  'window-minimized', 'secondary-sid', 'chapter', 'audio-device', 'audio-device-list',
 ];
 // Propriedades que mudam a cada quadro: vão para a interface agrupadas (no máx. ~10x por segundo).
 const THROTTLED = new Set(['time-pos', 'demuxer-cache-state', 'estimated-vf-fps', 'frame-drop-count', 'vo-delayed-frame-count', 'display-fps']);
@@ -50,6 +52,12 @@ class PlayerSession {
     this.videoHwnd = null; // janela do mpv ligada à dos controles (Windows)
     this._propQueue = new Map();
     this._propTimer = null;
+    this.screen = SF.sanitizeScreen(); // encaixe na tela (tarjas, preencher, zoom)
+    this.sub = SUB.sanitizeSub(ctx.settings().subtitles);
+    this.fx = { night: false, voice: false, ...(ctx.settings().player.audioFx || {}) };
+    this.bars = null; // tarjas pretas encontradas no arquivo
+    this.ai = null; // resolução e FPS em que a IA está trabalhando
+    this._budget = 1; // o auto-ajuste diminui para aliviar a placa
     this.logFile = path.join(ensureDir(userDir('logs')), 'mpv.log');
   }
 
@@ -149,6 +157,9 @@ class PlayerSession {
     return { ...this.restoreBounds };
   }
 
+  // Em janela os cantos acompanham o Windows 11; maximizado e tela cheia ficam retos.
+  _corners() { return this.mode === 'window' ? 'round' : 'donotround'; }
+
   _setMode(mode) {
     if (!this.win || this.win.isDestroyed()) return;
     if (this.mode === 'window' && mode !== 'window') this.restoreBounds = this.win.getBounds();
@@ -163,6 +174,7 @@ class PlayerSession {
         this.restoreBounds = { width: Math.min(r.width, wa.width), height: Math.min(r.height, wa.height), x: wa.x + Math.round((wa.width - Math.min(r.width, wa.width)) / 2), y: wa.y + Math.round((wa.height - Math.min(r.height, wa.height)) / 2) };
       }
     }
+    if (IS_WIN && this.ipc) this.ipc.safe('set_property', 'window-corners', this._corners());
     this.win.setBounds(this._targetBounds(disp));
     this._syncMpv();
     this._sendWindowState();
@@ -293,7 +305,7 @@ class PlayerSession {
       `--input-ipc-server=${this.socketPath}`,
       `--geometry=${this._geometry()}`, '--force-window-position=yes', '--keepaspect-window=no',
       '--window-dragging=no', '--ontop=no', '--title=Chimpanzé Player',
-      ...(IS_WIN ? ['--show-in-taskbar=no', '--auto-window-resize=no', '--window-corners=donotround', '--hidpi-window-scale=no', '--snap-window=no'] : []),
+      ...(IS_WIN ? ['--show-in-taskbar=no', '--auto-window-resize=no', `--window-corners=${this._corners()}`, '--hidpi-window-scale=no', '--snap-window=no'] : []),
       '--no-config', '--idle=yes', '--keep-open=yes', '--force-window=yes',
       '--input-default-bindings=no', '--input-vo-keyboard=no', '--input-cursor=no', '--input-media-keys=no',
       '--osc=no', '--osd-level=0', '--osd-bar=no', '--border=no', '--load-scripts=no',
@@ -307,7 +319,7 @@ class PlayerSession {
       '--demuxer-max-bytes=512MiB', '--demuxer-max-back-bytes=128MiB', '--cache=yes',
       `--volume=${Math.max(0, Math.min(150, Number(p.volume) || 100))}`, '--volume-max=150',
       '--sub-auto=fuzzy', '--sub-file-paths=subs;Subs;legendas;Legendas;subtitles',
-      '--sub-font-size=46', '--sub-border-size=2.5', '--sub-shadow-offset=1', '--sub-margin-y=48',
+      ...Object.entries(SUB.subProps(this.sub)).map(([k, v]) => `--${k}=${v === true ? 'yes' : v === false ? 'no' : v}`),
       '--audio-file-auto=fuzzy', '--alang=' + (p.audioLang || ''), '--slang=' + (p.subLang || 'pt-BR,pt,por,pob,ptb'),
       '--subs-with-matching-audio=no', '--screenshot-format=png',
       `--screenshot-directory=${ensureDir(path.join(app.getPath('pictures'), 'Chimpanze Player'))}`,
@@ -369,6 +381,56 @@ class PlayerSession {
     return s.video;
   }
 
+  _screenFor(itemId) {
+    const s = this.ctx.settings();
+    return (itemId && s.titleScreen && s.titleScreen[itemId]) || s.screen;
+  }
+
+  // Legendas externas e sincronia guardadas por arquivo.
+  _media() {
+    const all = this.ctx.media();
+    const p = this.current && this.current.path;
+    return p ? all[p] || null : null;
+  }
+
+  _saveMedia(patch) {
+    const p = this.current && this.current.path;
+    if (!p) return;
+    const all = this.ctx.media();
+    const next = { ...(all[p] || {}), ...patch };
+    if (!(next.subs || []).length && !next.subDelay && !next.audioDelay) delete all[p]; else all[p] = next;
+    this.ctx.saveMedia();
+  }
+
+  async _restoreMedia() {
+    const p = this.current && this.current.path;
+    const m = this._media() || {};
+    await this.ipc.safe('set_property', 'sub-delay', Number(m.subDelay) || 0);
+    await this.ipc.safe('set_property', 'audio-delay', Number(m.audioDelay) || 0);
+    for (const s of m.subs || []) if (fs.existsSync(s.file)) await this._addSub(s.file, s.on ? 'select' : 'auto', true);
+    if (this.current && this.current.path === p) this._mediaReady = true;
+  }
+
+  async _addSub(file, flag = 'select', silent = false) {
+    const known = (this.state['track-list'] || []).find((t) => t.type === 'sub' && t.external && path.resolve(String(t['external-filename'] || '')) === path.resolve(file));
+    if (known) {
+      // Relê o arquivo: ele pode ter sido corrigido desde que foi aberto.
+      if (flag === 'select') { await this.ipc.safe('sub-reload', known.id); await this.ipc.safe('set_property', 'sid', known.id); }
+      return true;
+    }
+    try {
+      await this.ipc.command('sub-add', file, flag, path.basename(file));
+    } catch (e) {
+      if (!silent) this._toast(`Não consegui abrir “${path.basename(file)}” como legenda.`, 'error');
+      return false;
+    }
+    if (silent) return true;
+    const subs = ((this._media() || {}).subs || []).filter((s) => s.file !== file).map((s) => ({ ...s, on: false }));
+    this._saveMedia({ subs: [...subs, { file, on: true }] });
+    this._toast(`Legenda “${path.basename(file)}” aplicada. Ela volta sozinha da próxima vez.`, 'ok');
+    return true;
+  }
+
   // ---------- carregamento ----------
   _resolve(req) {
     const lib = this.ctx.library;
@@ -403,7 +465,15 @@ class PlayerSession {
     try { cur = this._resolve(req); } catch (e) { this._toast(e.message, 'error'); return; }
     if (!fs.existsSync(cur.path)) { this._toast('Arquivo não encontrado: ' + cur.path, 'error'); return; }
     this._saveProgressNow();
+    const sameTitle = this.current && this.current.itemId === cur.itemId;
     this.current = cur;
+    this._mediaReady = false;
+    this._decKey = null;
+    this._barsDone = false;
+    this.bars = null;
+    this.ai = null;
+    this._budget = 1;
+    if (!sameTitle) this.screen = SF.sanitizeScreen(this._screenFor(cur.itemId));
     this.endHandled = false;
     this.state = {};
     // Ponto de retomada
@@ -438,8 +508,21 @@ class PlayerSession {
       skipSeconds: s.player.skipSeconds || 10,
       hasNext: !!this._neighbor(1),
       hasPrev: !!this._neighbor(-1),
+      subPresets: Object.keys(SUB.SUB_PRESETS),
+      ui: { accent: s.ui.accent, theme: s.ui.theme },
+      prefs: this._prefs(),
     };
   }
+
+  _prefs() {
+    const s = this.ctx.settings();
+    return {
+      screen: this.screen, titleScreen: !!(this.current && this.current.itemId && s.titleScreen[this.current.itemId]),
+      sub: this.sub, fx: this.fx, bars: this.bars, ai: this.ai,
+    };
+  }
+
+  _sendPrefs() { this._send('player:prefs', { ...this._prefs(), accent: this.ctx.settings().ui.accent }); }
 
   _neighbor(dir) {
     const c = this.current;
@@ -457,8 +540,12 @@ class PlayerSession {
     // e causava um ciclo de destruir/recriar a IA a cada poucos segundos).
     if (name === 'video-dec-params' && value) {
       const k = `${value.w}x${value.h}`;
-      if (k !== this._decKey) { this._decKey = k; this._applyFilters(false); }
+      if (k !== this._decKey) { this._decKey = k; this._barsDone = false; this._prepareVideo(value); }
     }
+    if ((name === 'sub-delay' || name === 'audio-delay') && this._mediaReady && typeof value === 'number') {
+      this._saveMedia({ [name === 'sub-delay' ? 'subDelay' : 'audioDelay']: Math.round(value * 1000) / 1000 });
+    }
+    if (name === 'sid' && this._mediaReady) this._rememberSub(value);
     if (name === 'eof-reached' && value === true) this._onEnd();
     // Se o usuário clicar na janela do vídeo, devolve o foco aos controles.
     if (name === 'focused' && value === true && this.win && !this.win.isDestroyed() && !this.win.isFocused()) this.win.focus();
@@ -473,15 +560,45 @@ class PlayerSession {
     }
   }
 
+  // Guarda qual legenda externa ficou ligada, para voltar igual na próxima vez.
+  _rememberSub(sid) {
+    const m = this._media();
+    if (!m || !(m.subs || []).length) return;
+    const t = (this.state['track-list'] || []).find((x) => x.type === 'sub' && x.id === sid);
+    const file = t && t.external ? path.resolve(String(t['external-filename'] || '')) : null;
+    this._saveMedia({ subs: m.subs.map((s) => ({ ...s, on: file === path.resolve(s.file) })) });
+  }
+
+  // Descobre as tarjas antes de ligar a IA, para o filtro ser montado uma vez só.
+  async _prepareVideo(dec) {
+    const key = this._decKey;
+    const file = this.current && this.current.path;
+    const dur = Number(this.state.duration) || Number(await this.ipc.get('duration').catch(() => 0)) || 0;
+    const found = SF.detectBars(mpvBinary(), file, dec.w, dec.h, dur).then((b) => {
+      if (this.closed || this._decKey !== key || !this.current || this.current.path !== file) return;
+      this.bars = b;
+      this._sendPrefs();
+    }).catch((e) => console.error('[player] tarjas', e.message));
+    let late = false;
+    await Promise.race([found, new Promise((r) => setTimeout(() => { late = true; r(); }, 4000))]);
+    if (this.closed || this._decKey !== key) return;
+    this._barsDone = true;
+    this._applyFilters(false);
+    if (late) found.then(() => { if (!this.closed && this._decKey === key) this._applyFilters(false); });
+  }
+
   _onEvent(ev) {
     if (ev === 'file-loaded') {
       this.endHandled = false;
       this.ipc.safe('set_property', 'start', 'none');
       this.appliedVf = null; // nova mídia: reaplica filtros
+      this._crop = null;
       this._applied = {};
       this._steps = 0;
-      this._decKey = null;
       this.applyVideo(this.video, { silent: true });
+      this._applyScreen();
+      this._applyAudioFx();
+      this._restoreMedia();
       clearInterval(this.saveTimer);
       this.saveTimer = setInterval(() => this._saveProgressNow(), 5000);
       this._send('player:loaded', {});
@@ -573,14 +690,23 @@ class PlayerSession {
     const wantRtx = eff.aiEngine === 'rtx' || (eff.aiEngine === 'auto' && rtxInstalled);
     if (!w || !h) return { wait: true };
     if (wantRtx && rtxInstalled) {
-      const modelKey = eff.rifeModel;
+      const modelKey = RTX_MODEL;
       if (rtx.engineReady(modelKey)) {
         const d = rtx.dirs();
-        const info = rtx.engineInfo(modelKey) || {};
+        // Vídeo mais largo que o motor comum: usa o motor ultrawide se já estiver pronto; senão, deixa
+        // para prepará-lo quando o player fechar (otimizar agora faria o vídeo travar).
+        const big = w > 1920 || h > 1088;
+        const ready = rtx.engineReady(modelKey + WIDE);
+        // Carga equivalente para a placa: depende de quantos quadros a IA cria, não só do FPS final.
+        const load = eff.targetFps * aiLoad(this.state['container-fps'], eff.targetFps);
+        const wide = big && ready && ['auto', 'native'].includes(eff.aiRes) && wideFits(rtx.engineInfo(modelKey + WIDE), w, h, load, this._budget);
+        if (big && !ready && wideWorth(rtx.engineInfo(modelKey), w, h, load)) this._wantWide = modelKey + WIDE;
+        const info = rtx.engineInfo(wide ? modelKey + WIDE : modelKey) || {};
+        const budget = wide ? Infinity : budgetMP(info, load) * this._budget;
         return {
           engine: 'rtx',
-          dims: processDims(w, h, eff.aiRes, 'rtx'),
-          rtx: { dir: d.base, dll: d.dll, engines: d.engines, cuda: d.cuda, model: RTX_MODELS[modelKey], fp16: info.fp16 !== false },
+          dims: processDims(w, h, eff.aiRes, 'rtx', { wide, budget }),
+          rtx: { dir: d.base, dll: d.dll, engines: d.engines, cuda: d.cuda, model: RTX_MODELS[modelKey], fp16: info.fp16 !== false, wide },
         };
       }
       if (!this._buildAsked) this._buildAsked = new Set();
@@ -596,7 +722,7 @@ class PlayerSession {
     if (eff.aiEngine !== 'vulkan') {
       if (!silent && !rtxInstalled && !this._rtxWarned) {
         this._rtxWarned = true;
-        this._toast(rtx && rtx.busy ? 'O motor de 60 FPS ainda está sendo preparado. Até lá, o vídeo toca no original.' : 'Motor de 60 FPS (RTX) indisponível. Reproduzindo no original.', 'info');
+        this._toast(rtx && rtx.busy ? 'A IA de fluidez ainda está sendo preparada. Até lá, o vídeo toca no original.' : 'IA de fluidez (RTX) indisponível. Reproduzindo no original.', 'info');
       }
       return { off: true };
     }
@@ -605,15 +731,22 @@ class PlayerSession {
 
   async _applyFilters(force, silent = true) {
     if (!this.ipc || !this.ipc.connected || !this.video) return;
+    // Espera saber das tarjas (cerca de 1 s): ligar a IA antes obrigaria a reiniciá-la logo depois.
+    if (!this._barsDone && this.screen.mode !== 'original') return;
     const eff = this._effective();
     const dec = this.state['video-dec-params'];
-    const srcW = dec && (dec.dw || dec.w);
-    const srcH = dec && (dec.dh || dec.h);
-    const osd = this.state['osd-dimensions'];
-    let displayH = 0;
+    const crop = this.screen.mode !== 'original' && this.bars && dec && this.bars.crop && this.bars.crop.w <= dec.w ? this.bars.crop : null;
+    const srcW = dec && (crop ? crop.w : dec.w);
+    const srcH = dec && (crop ? crop.h : dec.h);
+    let displayW = 0, displayH = 0;
     if (this.win && !this.win.isDestroyed()) {
       const d = screen.getDisplayMatching(this.win.getBounds());
+      displayW = Math.round(d.size.width * d.scaleFactor);
       displayH = Math.round(d.size.height * d.scaleFactor);
+      // Mais FPS do que o monitor mostra seria trabalho jogado fora.
+      const hz = d.displayFrequency || 60;
+      if (eff.targetFps > hz + 2) eff.targetFps = Math.max(60, Math.round(hz));
+      eff.targetFps = smoothTarget(this.state['container-fps'], eff.targetFps, hz);
     }
     let rife = null;
     let effForVf = eff;
@@ -621,11 +754,15 @@ class PlayerSession {
       rife = this._rifeCtx(eff, srcW, srcH, silent);
       if (rife.wait || rife.off) { rife = null; effForVf = { ...eff, motion: 'off' }; }
     }
-    // A altura que chega ao upscale da NVIDIA é a de saída da IA (pode ter sido reduzida).
-    const videoH = rife && rife.dims && rife.dims.scaled ? rife.dims.h : srcH;
-    // Arredonda para evitar recriar o filtro a cada pixel de redimensionamento.
-    const dispBucket = displayH ? Math.round(displayH / 60) * 60 : 0;
-    const { vf, hwdec, notes } = VP.buildFilters(effForVf, { videoH, displayH: dispBucket, rife }, this.statusFile);
+    if (rife) rife.crop = crop;
+    // O que chega ao upscale da NVIDIA é a saída da IA (pode ter sido reduzida).
+    const out = rife && rife.dims ? rife.dims : { w: srcW, h: srcH };
+    const { vf, hwdec, notes, vsr } = VP.buildFilters(effForVf, { videoW: out.w, videoH: out.h, displayW, displayH, cover: ['balanced', 'fill'].includes(this.screen.mode), rife }, this.statusFile);
+    this.ai = rife && rife.dims ? { w: rife.dims.w, h: rife.dims.h, fps: Math.round(eff.targetFps), load: eff.targetFps * aiLoad(this.state['container-fps'], eff.targetFps), engine: rife.engine, full: !rife.dims.scaled } : null;
+    this._sendPrefs();
+    // Com a IA ligada as tarjas já saem no filtro; sem ela, o corte é feito na hora de desenhar.
+    const cut = crop && !rife ? `${Math.floor(crop.w * vsr)}x${Math.floor(crop.h * vsr)}+0+${Math.ceil(crop.y * vsr)}` : '';
+    if (cut !== this._crop) { this._crop = cut; this.ipc.safe('set_property', 'video-crop', cut); }
     if (!force && vf === this.appliedVf) return;
     if (hwdec !== this.appliedHwdec) {
       this.appliedHwdec = hwdec;
@@ -647,6 +784,25 @@ class PlayerSession {
     if (!silent) for (const n of notes) this._toast(n, 'warn');
   }
 
+  _applyScreen() {
+    for (const [k, v] of Object.entries(SF.screenProps(this.screen))) this.ipc.safe('set_property', k, v);
+    this._sendPrefs();
+  }
+
+  _applySub() {
+    for (const [k, v] of Object.entries(SUB.subProps(this.sub))) this.ipc.safe('set_property', k, v);
+    this._sendPrefs();
+  }
+
+  // Modo noite: iguala sussurros e explosões. Vozes: realça a faixa da fala e baixa os graves.
+  _applyAudioFx() {
+    const f = [];
+    if (this.fx.voice) f.push('equalizer=f=2600:t=o:w=1.6:g=5', 'bass=g=-5:f=110');
+    if (this.fx.night) f.push('dynaudnorm=f=250:g=15:p=0.7:m=6');
+    this.ipc.safe('set_property', 'af', f.length ? `lavfi=[${f.join(',')}]` : '');
+    this._sendPrefs();
+  }
+
   // ---------- auto-ajuste de desempenho da IA ----------
   _adaptTick() {
     if (this.closed || !this.video) return;
@@ -659,7 +815,7 @@ class PlayerSession {
     // Minimizado/oculto o mpv não exibe quadros: isso não é lentidão da placa.
     const hidden = !this.win || this.win.isDestroyed() || this.win.isMinimized() || !this.win.isVisible() || st['window-minimized'];
     const idle = hidden || eff.motion !== 'rife' || !eff.aiAdaptive || st.pause || st['paused-for-cache'] || st.seeking || st['eof-reached'];
-    if (idle || this._lastDrop == null || Date.now() - (this._filterAt || 0) < 15000 || (this._steps || 0) >= 3) {
+    if (idle || this._lastDrop == null || Date.now() - (this._filterAt || 0) < 15000 || (this._steps || 0) >= 6) {
       this._lastDrop = drops;
       this._bad = 0;
       return;
@@ -667,7 +823,8 @@ class PlayerSession {
     const delta = drops - this._lastDrop;
     this._lastDrop = drops;
     const vfFps = Number(st['estimated-vf-fps']) || 0;
-    const target = eff.targetFps || Number(st['display-fps']) || 60;
+    const target = this.ai ? this.ai.fps : eff.targetFps;
+    if (!this.ai) return; // a IA não está ligada neste vídeo
     const slow = delta >= 4 || (vfFps > 0 && vfFps < target * 0.85);
     this._bad = slow ? (this._bad || 0) + 1 : Math.max(0, (this._bad || 0) - 1);
     if (this._bad >= 3) {
@@ -688,10 +845,18 @@ class PlayerSession {
     // No motor RTX, trocar de modelo exigiria otimizar outro (minutos): mexe em FPS/resolução antes.
     const rtxOn = !!(this.ctx.rtx && this.ctx.rtx.installed() && eff.aiEngine !== 'vulkan');
     if (msg) { /* já decidido */ }
+    else if (rtxOn && this._budget > 0.55 && this.ai && this.ai.w * this.ai.h > 0.65e6) {
+      // Encolhe a partir do tamanho atual (o cálculo pode ter sobrado e não estar limitando nada).
+      t.aiRes = 'auto';
+      const free = budgetMP(this.ctx.rtx.engineInfo(RTX_MODEL), this.ai.load);
+      this._budget = Math.min(this._budget, ((this.ai.w * this.ai.h) / 1e6) / free) * 0.75;
+      msg = 'a IA passou a trabalhar numa resolução menor; a imagem continua sendo ampliada.';
+    }
+    else if (rtxOn && this.ai && this.ai.fps > 60) { t.targetFps = 60; this._budget = 1; msg = `a placa não sustentou ${this.ai.fps} FPS neste vídeo; baixei para 60.`; }
     else if (!rtxOn && eff.rifeModel === 'quality') { t.rifeModel = 'balanced'; msg = 'IA trocada para o modelo equilibrado.'; }
-    else if (procH && procH.h > 1080 && eff.aiRes !== '720' && eff.aiRes !== '1080') { t.aiRes = '1080'; msg = 'A IA passou a trabalhar em 1080p.'; }
+    else if (!rtxOn && procH && procH.h > 1080 && eff.aiRes !== '720' && eff.aiRes !== '1080') { t.aiRes = '1080'; msg = 'A IA passou a trabalhar em 1080p.'; }
     else if (!rtxOn && eff.rifeModel === 'balanced') { t.rifeModel = 'fast'; msg = 'IA trocada para o modelo rápido.'; }
-    else if (procH && procH.h > 720 && eff.aiRes !== '720') { t.aiRes = '720'; msg = 'A IA passou a trabalhar em 720p (a imagem final continua sendo ampliada).'; }
+    else if (!rtxOn && procH && procH.h > 720 && eff.aiRes !== '720') { t.aiRes = '720'; msg = 'A IA passou a trabalhar em 720p (a imagem final continua sendo ampliada).'; }
     else if (eff.upscaler.startsWith('anime4k')) { t.upscaler = 'none'; msg = 'Anime4K desligado para liberar a placa.'; }
     else { t.motion = 'off'; msg = 'A placa não acompanhou 60 FPS neste vídeo; voltei para o original.'; }
     this._filterAt = Date.now();
@@ -709,7 +874,7 @@ class PlayerSession {
       if (txt) {
         const [kind, msg] = txt.split('|');
         if (kind === 'erro') this._toast('Interpolação por IA indisponível: ' + msg + ' — reproduzindo sem interpolação.', 'warn');
-        else if (kind === 'ok') this._toast('Interpolação por IA ativa: ' + msg, 'ok');
+        else if (kind === 'ok') console.log('[ia]', msg); // a barra já mostra o FPS; aviso aqui só atrapalha
         else if (kind === 'passthrough') this._toast(msg, 'info');
         try { fs.rmSync(this.statusFile, { force: true }); } catch (_) { /* ok */ }
         return;
@@ -737,6 +902,62 @@ class PlayerSession {
       case 'add-volume': return ipc.safe('add', 'volume', Number(cmd.value) || 0);
       case 'toggle-mute': return ipc.safe('cycle', 'mute');
       case 'set-track': return ipc.safe('set_property', cmd.kind, cmd.id === 'no' ? 'no' : Number(cmd.id));
+      case 'add-sub': {
+        const dir = this.current ? path.dirname(this.current.path) : undefined;
+        const r = await dialog.showOpenDialog(this.win, { title: 'Escolha a legenda', defaultPath: dir, properties: ['openFile'], filters: [{ name: 'Legendas', extensions: SUB.SUB_EXTS }, { name: 'Todos os arquivos', extensions: ['*'] }] });
+        return r.canceled || !r.filePaths[0] ? false : this._addSub(r.filePaths[0]);
+      }
+      case 'add-sub-file': {
+        const f = String(cmd.file || '');
+        if (!SUB.SUB_EXTS.includes(path.extname(f).slice(1).toLowerCase()) || !fs.existsSync(f)) return this._toast('Solte aqui um arquivo de legenda (.srt, .ass, .vtt, .sub…).', 'warn');
+        return this._addSub(f);
+      }
+      case 'remove-sub': {
+        const t = (st['track-list'] || []).find((x) => x.type === 'sub' && x.id === cmd.id && x.external);
+        if (!t) return null;
+        const file = path.resolve(String(t['external-filename'] || ''));
+        await ipc.safe('sub-remove', cmd.id);
+        this._saveMedia({ subs: ((this._media() || {}).subs || []).filter((s) => path.resolve(s.file) !== file) });
+        return true;
+      }
+      case 'sub-now': return ipc.safe('sub-step', cmd.dir < 0 ? -1 : 1);
+      case 'reset-delay': return ipc.safe('set_property', cmd.kind === 'audio' ? 'audio-delay' : 'sub-delay', 0);
+      case 'set-sub': case 'sub-preset': {
+        const before = this.sub.codepage;
+        const base = cmd.type === 'sub-preset' ? { ...SUB.DEFAULT_SUB, ...(SUB.SUB_PRESETS[cmd.name] || {}), codepage: this.sub.codepage, noSdh: this.sub.noSdh, force: this.sub.force, secondTop: this.sub.secondTop } : { ...this.sub, ...cmd.patch };
+        this.sub = SUB.sanitizeSub(base);
+        this.ctx.settings().subtitles = { ...this.sub };
+        this.ctx.saveSettings();
+        this._applySub();
+        if (this.sub.codepage !== before) await ipc.safe('sub-reload');
+        return this.sub;
+      }
+      case 'set-screen': {
+        this.screen = SF.sanitizeScreen({ ...this.screen, ...cmd.patch });
+        const s = this.ctx.settings();
+        if (this.current && this.current.itemId) s.titleScreen[this.current.itemId] = { ...this.screen };
+        else s.screen = { ...this.screen };
+        this.ctx.saveSettings();
+        this._applyScreen();
+        if (cmd.patch && cmd.patch.mode) await this._applyFilters(false);
+        return this.screen;
+      }
+      case 'screen-default': {
+        const s = this.ctx.settings();
+        s.screen = { ...this.screen };
+        if (this.current && this.current.itemId) delete s.titleScreen[this.current.itemId];
+        this.ctx.saveSettings();
+        this._sendPrefs();
+        return this._toast('Este encaixe agora vale para todos os vídeos.', 'ok');
+      }
+      case 'set-fx': {
+        this.fx = { ...this.fx, ...cmd.patch };
+        this.ctx.settings().player.audioFx = { ...this.fx };
+        this.ctx.saveSettings();
+        return this._applyAudioFx();
+      }
+      case 'set-audio-device': return ipc.safe('set_property', 'audio-device', String(cmd.name || 'auto'));
+      case 'set-chapter': return ipc.safe('set_property', 'chapter', Number(cmd.index) || 0);
       case 'cycle-sub': return ipc.safe('cycle', 'sid');
       case 'cycle-audio': return ipc.safe('cycle', 'aid');
       case 'set-speed': return ipc.safe('set_property', 'speed', Math.max(0.25, Math.min(4, Number(cmd.value) || 1)));
@@ -766,14 +987,27 @@ class PlayerSession {
       case 'resize': {
         if (this.mode !== 'window') return null;
         const b = this.win.getBounds();
-        const nb = { x: b.x, y: b.y, width: Math.max(480, Math.round(b.width + cmd.dw)), height: Math.max(270, Math.round(b.height + cmd.dh)) };
+        // edge: lados que estão sendo puxados (n, s, e, w e combinações).
+        const edge = String(cmd.edge || 'se');
+        const width = Math.max(560, Math.round(b.width + (edge.includes('w') ? -cmd.dw : edge.includes('e') ? cmd.dw : 0)));
+        const height = Math.max(320, Math.round(b.height + (edge.includes('n') ? -cmd.dh : edge.includes('s') ? cmd.dh : 0)));
+        const nb = { x: edge.includes('w') ? b.x + b.width - width : b.x, y: edge.includes('n') ? b.y + b.height - height : b.y, width, height };
         this.win.setBounds(nb);
         this.restoreBounds = nb;
         return null;
       }
       case 'set-video': {
         for (const k of Object.keys(cmd.patch || {})) delete this.tune[k];
-        if ('motion' in (cmd.patch || {}) || 'aiEngine' in (cmd.patch || {})) this.tune = {};
+        if (['motion', 'aiEngine', 'targetFps', 'rifeModel', 'aiRes'].some((k) => k in (cmd.patch || {}))) { this.tune = {}; this._budget = 1; this._steps = 0; }
+        // Fluidez é escolha para a placa, não para o filme: fica valendo para os próximos vídeos.
+        const flu = Object.fromEntries(Object.entries(cmd.patch || {}).filter(([k]) => ['motion', 'targetFps', 'rifeModel', 'aiEngine', 'aiRes', 'aiAdaptive'].includes(k)));
+        if (Object.keys(flu).length) {
+          const s = this.ctx.settings();
+          Object.assign(s.video, flu);
+          const own = this.current && s.videoProfiles[this.current.itemId];
+          if (own) Object.assign(own, flu);
+          this.ctx.saveSettings();
+        }
         return this.applyVideo({ ...this.video, ...cmd.patch });
       }
       case 'preset': {
@@ -875,6 +1109,7 @@ class PlayerSession {
     clearTimeout(this._syncTimer);
     try { screen.removeListener('display-metrics-changed', this._onDisplayChange); } catch (_) { /* ok */ }
     try { if (this.win && !this.win.isDestroyed()) { this.win.removeAllListeners(); this.win.destroy(); } } catch (_) { /* ok */ }
+    if (this._wantWide && this.ctx.prepareWide) this.ctx.prepareWide(this._wantWide);
     this.ctx.onClosed(this);
   }
 }
