@@ -23,14 +23,14 @@ const TRT_FILES = [
 const BUNDLE_VERSION = 2;
 const TRT_PART_SIZES = [2147483647, 464467988];
 
-// Chave interna -> nome do modelo no vs-mlrt
-// Um modelo só: o 4.25 lite (antigo "equilibrado") estoura em 16 bits e entrega quadros vazios (tela
-// verde); o 4.22 lite não é mais rápido que o 4.26 nesta placa. Medido em dez/2026.
-const MODELS = { quality: 'v4_26' };
-const MODEL = 'quality';
-// Motor extra para vídeos mais largos que 1920 ou mais altos que 1088 (ultrawide e 1440p nativos).
-const WIDE = '-wide';
-const baseModel = (key) => String(key).replace(WIDE, '');
+// Um modelo só: o RIFE 4.26 alterado por tools/rife-fullres.js. A rede acha o movimento numa cópia com
+// metade do tamanho e monta o quadro com os pontos da imagem original, então a resolução nunca cai.
+// (Reduzir o vídeo inteiro antes da IA, como era até a 1.6.0, jogava fora 60% do detalhe em 144 FPS.)
+const MODELS = { full: 'v4_26' };
+const MODEL = 'full';
+const MODELS_DIR = 'full'; // dentro de models/
+const MAX_W = 3440, MAX_H = 1440; // maior imagem que o motor aceita
+const FPS_STEPS = [144, 120, 90, 60];
 
 function bundleDir() { return path.join(resourcesDir(), 'vs', 'rtx'); }
 function baseDir() { return path.join(asciiWorkDir(), 'rtx'); }
@@ -43,6 +43,7 @@ class RtxEngine extends EventEmitter {
     this.busy = null; // 'install' | 'build'
     this.builds = new Map(); // model -> Promise
     this.state = this._loadState();
+    this.limit = Infinity; // aprendido com o vídeo tocando (vale até fechar o app)
   }
 
   _loadState() {
@@ -88,7 +89,7 @@ class RtxEngine extends EventEmitter {
   }
 
   dirs() {
-    return { base: baseDir(), cuda: cudaDir(), engines: path.join(baseDir(), 'engines'), dll: path.join(baseDir(), 'vstrt.dll') };
+    return { base: baseDir(), cuda: cudaDir(), engines: path.join(baseDir(), 'engines'), models: path.join(baseDir(), 'models', MODELS_DIR), dll: path.join(baseDir(), 'vstrt.dll') };
   }
 
   // ---------- instalação ----------
@@ -162,17 +163,15 @@ class RtxEngine extends EventEmitter {
     const dst = ensureDir(baseDir());
     ensureDir(path.join(dst, 'engines'));
     for (const f of ['vstrt.dll', 'vsmlrt.py', 'rtx_tool.py']) fs.copyFileSync(path.join(src, f), path.join(dst, f));
-    for (const sub of ['rife', 'rife_v2']) {
-      const from = path.join(src, 'models', sub);
-      if (!fs.existsSync(from)) continue;
-      const to = ensureDir(path.join(dst, 'models', sub));
-      for (const f of fs.readdirSync(from)) {
-        const t = path.join(to, f);
-        if (!fs.existsSync(t) || fs.statSync(t).size !== fs.statSync(path.join(from, f)).size) fs.copyFileSync(path.join(from, f), t);
-      }
-    }
+    this._copyModels();
     ensureDir(cudaDir());
     fs.copyFileSync(path.join(src, 'trtexec.exe'), path.join(cudaDir(), 'trtexec.exe'));
+  }
+
+  _copyModels() {
+    const from = path.join(bundleDir(), 'models', MODELS_DIR, 'rife_v2');
+    const to = ensureDir(path.join(baseDir(), 'models', MODELS_DIR, 'rife_v2'));
+    for (const f of fs.readdirSync(from)) fs.copyFileSync(path.join(from, f), path.join(to, f));
   }
 
   // Download com retomada: se ficar lento ou parado, reconecta pedindo só o que falta (Range).
@@ -283,18 +282,19 @@ class RtxEngine extends EventEmitter {
     if (!append) fs.renameSync(tmp, file);
   }
 
-  // ---------- motores (um por modelo; aceita qualquer resolução até 1920x1088) ----------
+  // ---------- motor (aceita qualquer resolução até 3440x1440) ----------
   ensureEngine(modelKey) {
-    if (!MODELS[baseModel(modelKey)]) modelKey = MODEL;
+    if (!MODELS[modelKey]) modelKey = MODEL;
     if (this.engineReady(modelKey)) return Promise.resolve(this.state.engines[modelKey]);
     if (this.builds.has(modelKey)) return this.builds.get(modelKey);
     const p = (async () => {
       this.emit('build', { model: modelKey, phase: 'start' });
-      this._progress(`Otimizando a IA para sua placa (${labelOf(modelKey)}) — só na primeira vez, leva de 3 a 8 minutos…`, 92);
+      this._progress(`Otimizando a IA para sua placa — só na primeira vez, leva alguns minutos…`, 92);
       // O app pode ter sido atualizado depois da instalação do motor.
       for (const f of ['vsmlrt.py', 'rtx_tool.py']) fs.copyFileSync(path.join(bundleDir(), f), path.join(baseDir(), f));
-      const r = await this._runTool(['build', MODELS[baseModel(modelKey)], ...(modelKey.endsWith(WIDE) ? ['wide'] : [])], 25 * 60000);
-      if (!r.ok && this._aborted === modelKey) { this._aborted = null; this.emit('build', { model: modelKey, phase: 'error' }); throw new Error('Interrompido para o vídeo tocar liso.'); }
+      this._copyModels();
+      const began = Date.now();
+      const r = await this._runTool(['build', MODELS[modelKey], path.join(baseDir(), 'models', MODELS_DIR)], 25 * 60000);
       if (!r.ok) {
         this.state.engines[modelKey] = { ok: false, error: r.error, at: Date.now() };
         this.state.lastError = r.error;
@@ -302,7 +302,9 @@ class RtxEngine extends EventEmitter {
         this.emit('build', { model: modelKey, phase: 'error', error: r.error });
         throw new Error(r.error || 'Falha ao otimizar a IA.');
       }
-      this.state.engines[modelKey] = { ok: true, fp16: r.fp16, fps: r.fps, seconds: r.build_seconds, at: Date.now() };
+      // Motores de versões anteriores do app não servem mais.
+      this.state.engines = { [modelKey]: { ok: true, fps: r.fps, busy: r.busy, busyBuild: r.busy_build, seconds: r.build_seconds, at: Date.now() } };
+      this._dropOldEngines(began);
       if (r.device) this.state.device = r.device;
       this._saveState();
       this.emit('build', { model: modelKey, phase: 'done', result: this.state.engines[modelKey] });
@@ -312,9 +314,40 @@ class RtxEngine extends EventEmitter {
     return p;
   }
 
-  // Um vídeo vai abrir: para o preparo do motor ultrawide, que disputaria a placa. Recomeça depois.
-  abortWide() {
-    for (const key of this.builds.keys()) if (key.endsWith(WIDE) && this._tool) { this._aborted = key; try { this._tool.kill(); } catch (_) { /* ok */ } }
+  // Com a placa ocupada (outro vídeo, um jogo) o motor sai até 40% mais lento e a medida, baixa.
+  // Aqui o app refaz o que saiu assim, numa pasta à parte, e só troca se ficar mais rápido.
+  async improve() {
+    const e = this.state.engines[MODEL];
+    if (!e || !e.ok || (e.tries || 0) >= 8 || this.busy || this.builds.size || this._measuring) return;
+    const redo = e.busyBuild > 25;
+    if (!redo && !(e.busy > 15)) return;
+    this._measuring = true;
+    const dir = path.join(baseDir(), 'engines'), tmp = path.join(baseDir(), 'engines-novo');
+    try {
+      if (redo) { fs.rmSync(tmp, { recursive: true, force: true }); ensureDir(tmp); }
+      const r = await this._runTool(['build', MODELS[MODEL], path.join(baseDir(), 'models', MODELS_DIR), ...(redo ? [tmp] : [])], 10 * 60000);
+      if (!r.ok || !this._measuring) return;
+      e.tries = (e.tries || 0) + 1;
+      const sum = (x) => Object.values(x || {}).reduce((a, b) => a + b, 0);
+      if (redo) {
+        if (sum(r.fps) > sum(e.fps)) {
+          for (const f of fs.readdirSync(tmp)) fs.copyFileSync(path.join(tmp, f), path.join(dir, f));
+          Object.assign(e, { fps: r.fps, busy: r.busy, busyBuild: r.busy_build });
+        }
+      } else {
+        for (const [k, v] of Object.entries(r.fps || {})) e.fps[k] = Math.max(e.fps[k] || 0, v);
+        e.busy = Math.min(e.busy, r.busy);
+      }
+      this._saveState();
+    } finally { this._measuring = false; fs.rmSync(tmp, { recursive: true, force: true }); }
+  }
+
+  // Um vídeo vai abrir: isso disputaria a placa. Fica para depois.
+  abortImprove() { if (this._measuring && this._tool) { execFile('taskkill', ['/pid', String(this._tool.pid), '/T', '/F'], { windowsHide: true }, () => {}); } } // /T: leva junto o trtexec
+
+  _dropOldEngines(began) {
+    const dir = path.join(baseDir(), 'engines');
+    try { for (const f of fs.readdirSync(dir)) if (/\.engine(\.cache)?$/.test(f) && fs.statSync(path.join(dir, f)).mtimeMs < began) fs.rmSync(path.join(dir, f), { force: true }); } catch (_) { /* em uso: fica para depois */ }
   }
 
   engineInfo(modelKey) { return (this.state.engines || {})[modelKey] || null; }
@@ -364,8 +397,6 @@ class RtxEngine extends EventEmitter {
   }
 }
 
-function labelOf(k) { return String(k).endsWith(WIDE) ? 'vídeos ultrawide' : 'RIFE 4.26'; }
-
 function friendlyError(text) {
   const t = String(text || '');
   if (/driver too old|CUDA driver version is insufficient|cudaErrorInsufficientDriver/i.test(t)) return 'O driver da NVIDIA está desatualizado para o TensorRT. Atualize o driver pelo app da NVIDIA e tente de novo.';
@@ -377,18 +408,20 @@ function friendlyError(text) {
 }
 
 /**
- * Quantos megapixels a IA pode processar por quadro mantendo `fps` com folga, segundo a velocidade medida
- * nesta placa. O tempo por quadro cresce em linha reta com a área: t = a + b × megapixels.
+ * Quantos quadros por segundo esta placa cria numa imagem de w×h, segundo a medição feita no preparo.
+ * O tempo por quadro cresce em linha reta com a área: t = a + b × megapixels.
  */
-const HEADROOM = 1.4; // sobra para decodificar, ampliar (RTX VSR) e exibir
-function budgetMP(info, fps) {
-  const pts = Object.entries((info && info.fps) || {}).map(([k, v]) => { const [w, h] = k.split('x').map(Number); return { mp: (w * h) / 1e6, t: 1000 / v }; })
+function speedAt(info, w, h) {
+  const pts = Object.entries((info && info.fps) || {}).map(([k, v]) => { const [a, b] = k.split('x').map(Number); return { mp: (a * b) / 1e6, t: 1000 / v }; })
     .filter((p) => p.mp > 0 && Number.isFinite(p.t)).sort((x, y) => x.mp - y.mp);
-  if (pts.length < 2) return Infinity;
-  const p0 = pts[0], p1 = pts[pts.length - 1];
-  const b = (p1.t - p0.t) / (p1.mp - p0.mp);
-  if (!(b > 0)) return Infinity;
-  return (1000 / (fps * HEADROOM) - (p0.t - b * p0.mp)) / b;
+  if (!pts.length) return 0;
+  const mp = (w * h) / 1e6;
+  if (pts.length === 1) return 1000 / (pts[0].t * Math.max(1, mp / pts[0].mp));
+  let i = pts.findIndex((p) => p.mp >= mp);
+  if (i < 1) i = i === 0 ? 1 : pts.length - 1;
+  const p0 = pts[i - 1], p1 = pts[i];
+  const t = p0.t + Math.max(0, (p1.t - p0.t) / (p1.mp - p0.mp)) * (mp - p0.mp);
+  return 1000 / Math.max(t, p0.t * 0.5);
 }
 
 /**
@@ -397,60 +430,72 @@ function budgetMP(info, fps) {
  */
 function smoothTarget(src, target, hz) {
   if (!(src > 1)) return target;
+  // 25 -> 60 não encaixa (só 1 quadro original em cada 12); 75 aproveita 1 em cada 3 e cria menos quadros.
+  if (target === 60 && Math.round(src) === 25 && hz >= 75) return src * 3;
   const n = Math.round(target / src);
   const exact = src * n;
-  if (n < 2 || Math.abs(exact / target - 1) > 0.05) return target;
+  // 90 não é múltiplo de nada comum: 24 -> 96 e 25 -> 100 saem mais uniformes e até mais leves.
+  if (n < 2 || Math.abs(exact / target - 1) > (target === 90 ? 0.12 : 0.05)) return target;
   return exact > target * 1.003 && hz && exact > hz + 1 ? target : Math.round(exact * 1000) / 1000;
 }
 
-/**
- * Peso real para a placa: de tudo que sai, só os quadros que não existem no original passam pela IA.
- * A medição foi feita com 24 -> 60 (4 criados a cada 5), então esse caso vale 1.
- */
-function aiLoad(src, target) {
-  if (!(src > 1)) return 1.25;
+// Quadros que a IA precisa criar por segundo: só os que não existem no original passam por ela.
+function madePerSecond(src, target) {
+  if (!(src > 1)) return target;
   const s = Math.round(src), t = Math.round(target);
   const gcd = (a, b) => (b ? gcd(b, a % b) : a);
-  return (1 - gcd(s, t) / t) / 0.8;
+  return t - gcd(s, t);
 }
 
 /**
- * O motor ultrawide só vale a pena na resolução cheia: em tamanhos menores ele quase não fica mais
- * rápido (medido), e aí o motor comum entrega mais resolução para o mesmo FPS.
+ * Tamanho em que os quadros são criados: o do arquivo, em qualquer monitor. Só um vídeo que passa do
+ * limite do motor (4K) diminui, e apenas até o tamanho em que aparece na tela: o resto nem seria mostrado.
+ * null = grande demais para o motor sem perder imagem.
  */
-function wideFits(info, w, h, fps, spare = 1) {
-  const v = info && info.fps && info.fps['2560x1080'];
-  if (!v || w > 2560 || h > 1440) return false;
-  return v * Math.min(1, (2560 * 1080) / (w * h)) * spare >= fps * HEADROOM;
-}
-
-// Antes de gastar minutos preparando o motor ultrawide: ele caberia, pela medida do motor comum?
-function wideWorth(info, w, h, fps) {
-  const v = info && info.fps && info.fps['1920x1080'];
-  return !!v && w <= 2560 && h <= 1440 && v * ((1920 * 1080) / (w * h)) >= fps * HEADROOM * 0.95;
+function fullDims(w, h, displayW, displayH, cover) {
+  if (w <= MAX_W && h <= MAX_H) return { w, h, scaled: false };
+  if (!displayW || !displayH) return null;
+  const s = Math.min(1, cover ? Math.max(displayW / w, displayH / h) : Math.min(displayW / w, displayH / h));
+  const nw = Math.round((w * s) / 4) * 4, nh = Math.round((h * s) / 4) * 4;
+  return nw <= MAX_W && nh <= MAX_H ? { w: nw, h: nh, scaled: true } : null;
 }
 
 /**
- * Dimensões de processamento para a IA.
- * res: 'auto' | 'native' | '1080' | '720'
- * opts: { wide, budget (megapixels) }. O motor RTX comum vai até 1920x1088; o "wide", até 2560x1440.
+ * Trabalho da placa, em milissegundos por segundo de vídeo: criar os quadros + ampliar e exibir todos.
+ * A segunda parte cresce com o tamanho e com a cor de 10 bits. Calibrado com vídeo tocando numa RTX 5070
+ * em tela cheia (3440x1440); as outras placas entram pela velocidade medida nelas em 1080p.
  */
-function processDims(w, h, res, engine, opts = {}) {
+// Limite tirado de vídeo tocando por um minuto, com outros programas abertos: em 1070 (1080p a 120, ultrawide
+// a 100) já se perdiam quadros nos picos; até 960 não se perdeu nenhum.
+const FULL_LOAD = 1000;
+function gpuLoad(info, dims, src, fps, { upscaler = 'rtx', deep = false } = {}) {
+  const v = speedAt(info, dims.w, dims.h), ref = speedAt(info, 1920, 1080);
+  if (!v || !ref) return Infinity;
+  const show = { none: 1.2, rtx: 2 }[upscaler] || 2.5;
+  return madePerSecond(src, fps) * (1000 / v) + fps * ((dims.w * dims.h) / 1e6) * (deep ? 1.2 : 1) * show * (1000 / ref / 6.02);
+}
+
+/**
+ * FPS oferecidos neste vídeo: os que o monitor mostra e a placa sustenta na resolução cheia.
+ * limit: aprendido quando a placa não acompanhou de verdade (mesma unidade do gpuLoad).
+ */
+function fpsChoices(info, dims, src, hz, opts = {}) {
+  if (!dims) return [];
+  const max = Math.min(FULL_LOAD, opts.limit || Infinity);
+  return FPS_STEPS.filter((f) => f <= hz + 2 && gpuLoad(info, dims, src, smoothTarget(src, f, hz), opts) <= max).reverse();
+}
+
+/** Vídeo com mais de 8 bits por cor (p010, yuv420p10…). Cuidado: nv12 é de 8 bits. */
+function isDeep(params) {
+  return /^p0|p1[0-6]/.test(String((params && (params['hw-pixelformat'] || params.pixelformat)) || ''));
+}
+
+/** Resolução de trabalho do motor Vulkan (outras placas), que não sabe preservar a imagem cheia. */
+function vulkanDims(w, h, res) {
   if (!w || !h) return null;
-  let s = 1;
-  if (res === '1080') s = Math.min(s, 1080 / h);
-  if (res === '720') s = Math.min(s, 720 / h);
-  if (res === 'auto') {
-    if (engine !== 'rtx' && h > 1080) s = Math.min(s, 1080 / h);
-    // Nunca abaixo de 0,6 MP: dali para baixo a imagem perde detalhe demais.
-    if (opts.budget != null && opts.budget !== Infinity) s = Math.min(s, Math.sqrt((Math.max(0.6, opts.budget) * 1e6) / (w * h)));
-  }
-  if (engine === 'rtx') s = Math.min(s, (opts.wide ? 2560 : 1920) / w, (opts.wide ? 1440 : 1088) / h);
-  // Reduzir só um pouquinho borra a imagem sem aliviar a placa.
-  if (s >= 0.97 && (engine !== 'rtx' || (w <= (opts.wide ? 2560 : 1920) && h <= (opts.wide ? 1440 : 1088)))) return { w, h, scaled: false };
-  const nw = Math.max(64, Math.round((w * s) / 8) * 8);
-  const nh = Math.max(64, Math.round((h * s) / 8) * 8);
-  return { w: nw, h: nh, scaled: true };
+  const s = Math.min(1, (res === '720' ? 720 : res === 'native' ? h : 1080) / h);
+  if (s >= 0.97) return { w, h, scaled: false };
+  return { w: Math.max(64, Math.round((w * s) / 8) * 8), h: Math.max(64, Math.round((h * s) / 8) * 8), scaled: true };
 }
 
-module.exports = { RtxEngine, MODELS, MODEL, WIDE, smoothTarget, aiLoad, budgetMP, wideFits, wideWorth, processDims, TRT_RTX_URL, friendlyError };
+module.exports = { RtxEngine, MODELS, MODEL, FPS_STEPS, smoothTarget, madePerSecond, speedAt, gpuLoad, fullDims, fpsChoices, isDeep, vulkanDims, TRT_RTX_URL, friendlyError };

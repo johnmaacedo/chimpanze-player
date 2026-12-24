@@ -142,24 +142,16 @@ function createMainWindow() {
 }
 
 // ---------- reprodução ----------
-// Motor extra para vídeos ultrawide: preparado só com o player fechado, para não disputar a placa.
-const wideWanted = new Set();
-let wideTimer = null;
-function buildWideWhenIdle() {
-  clearTimeout(wideTimer);
-  if (!wideWanted.size || quitting) return;
-  wideTimer = setTimeout(() => {
-    const key = [...wideWanted][0];
-    if (player || quitting || !rtx.installed()) return;
-    if (rtx.engineReady(key)) { wideWanted.delete(key); buildWideWhenIdle(); return; }
-    rtx.ensureEngine(key).then(() => { wideWanted.delete(key); send('notice', { text: 'IA pronta para vídeos ultrawide em resolução cheia.', level: 'ok' }); buildWideWhenIdle(); })
-      .catch((e) => console.error('[rtx] ultrawide', e.message));
-  }, 15000);
+// Refaz o preparo da IA que aconteceu com a placa ocupada. Só com o player fechado, para não travar vídeo.
+let improveTimer = null;
+function improveWhenIdle() {
+  clearTimeout(improveTimer);
+  improveTimer = setTimeout(() => { if (!player && !quitting && rtx.installed()) rtx.improve().catch((e) => console.error('[rtx] melhoria', e.message)); }, 20000);
 }
 
 async function startPlayback(req) {
-  clearTimeout(wideTimer);
-  rtx.abortWide();
+  clearTimeout(improveTimer);
+  rtx.abortImprove();
   if (player) { try { player.close(); } catch (_) { /* ok */ } player = null; }
   sources.hide();
   const session = new PlayerSession({
@@ -171,13 +163,12 @@ async function startPlayback(req) {
     saveMedia: () => mediaStore.save(600),
     hasNvidia: () => hasNvidia,
     rtx,
-    prepareWide: (key) => { wideWanted.add(key); },
     iconPath,
     icoPath,
     notice: (text, level) => send('notice', { text, level }),
     onClosed: (s) => {
       if (player === s) player = null;
-      setTimeout(buildWideWhenIdle, 50);
+      improveWhenIdle();
       progressStore.flush();
       mediaStore.flush();
       send('settings:changed', settings());
@@ -477,7 +468,12 @@ async function autoSetupRtx() {
       await rtx.install();
       send('notice', { text: 'IA de fluidez pronta! Os vídeos já abrem com a fluidez ligada.', level: 'ok' });
     }
-    if (!rtx.engineReady(model)) await rtx.ensureEngine(model);
+    if (!rtx.engineReady(model)) {
+      if (st.installed) send('notice', { text: 'Preparando a IA nova, que mantém a imagem na resolução do arquivo. Leva uns 2 minutos; até lá os vídeos tocam no original.', level: 'info' });
+      await rtx.ensureEngine(model);
+      if (st.installed) send('notice', { text: 'IA nova pronta.', level: 'ok' });
+    }
+    improveWhenIdle();
   } catch (e) {
     console.error('[rtx] preparação automática', e && e.message);
     // Tenta de novo em 10 minutos (rede instável etc.).

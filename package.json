@@ -1,7 +1,7 @@
 {
   "name": "chimpanze-player",
   "productName": "Chimpanzé Player",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Player de mídia local com interface estilo streaming, GPU, IA e torrent integrado.",
   "main": "src/main/main.js",
   "author": "João Victor de Macedo",
@@ -41,7 +41,8 @@
         "from": "resources",
         "to": ".",
         "filter": [
-          "**/*"
+          "**/*",
+          "!vs/rtx/models/rife{,_v2}/**"
         ]
       },
       {

@@ -8,7 +8,7 @@ const { BrowserWindow, screen, powerSaveBlocker, globalShortcut, app, dialog } =
 const { MpvIpc } = require('./mpv-ipc');
 const { IS_WIN, mpvBinary, userDir, ensureDir, vsRuntime, asciiWorkDir } = require('./paths');
 const VP = require('./video-profile');
-const { MODELS: RTX_MODELS, MODEL: RTX_MODEL, WIDE, smoothTarget, aiLoad, budgetMP, wideFits, wideWorth, processDims } = require('./rtx');
+const { MODELS: RTX_MODELS, MODEL: RTX_MODEL, smoothTarget, gpuLoad, fullDims, fpsChoices, isDeep, vulkanDims } = require('./rtx');
 const SF = require('./screen-fit');
 const SUB = require('./subtitles');
 const W = require('./win32');
@@ -57,7 +57,6 @@ class PlayerSession {
     this.fx = { night: false, voice: false, ...(ctx.settings().player.audioFx || {}) };
     this.bars = null; // tarjas pretas encontradas no arquivo
     this.ai = null; // resolução e FPS em que a IA está trabalhando
-    this._budget = 1; // o auto-ajuste diminui para aliviar a placa
     this.logFile = path.join(ensureDir(userDir('logs')), 'mpv.log');
   }
 
@@ -90,7 +89,7 @@ class PlayerSession {
     this.overlay = this.win;
     this.win.setMenu(null);
     this.win.on('focus', () => this._raise());
-    this.win.on('move', () => this._scheduleSync());
+    this.win.on('move', () => { this._scheduleSync(); this._checkDisplay(); });
     this.win.on('resize', () => this._scheduleSync());
     this.win.on('minimize', () => {
       if (this.videoHwnd) W.setVisible(this.videoHwnd, false);
@@ -111,7 +110,7 @@ class PlayerSession {
     this.win.on('close', (e) => { if (!this.closed) { e.preventDefault(); this.close(); } });
     // Se o Windows destruir os controles junto com a janela do vídeo (mpv caiu), encerra direito.
     this.win.on('closed', () => { if (!this.closed) this._crashed(); });
-    this._onDisplayChange = () => { if (!this.closed && this.mode !== 'window') this._setMode(this.mode); };
+    this._onDisplayChange = () => { if (!this.closed && this.mode !== 'window') this._setMode(this.mode); this._checkDisplay(); };
     screen.on('display-metrics-changed', this._onDisplayChange);
     // A interface carrega enquanto o mpv inicia (o vídeo abre mais rápido).
     const overlayLoaded = this.win.loadFile(path.join(__dirname, '..', 'renderer', 'overlay.html'))
@@ -206,6 +205,19 @@ class PlayerSession {
     this._lastGeom = g;
     if (this.videoHwnd && W.moveWindow(this.videoHwnd, this._physBounds())) return;
     this.ipc.safe('set_property', 'geometry', g);
+  }
+
+  // Outro monitor: muda o FPS possível e quanto a imagem é ampliada. Espera a janela parar de andar.
+  _checkDisplay() {
+    clearTimeout(this._dispTimer);
+    this._dispTimer = setTimeout(() => {
+      if (this.closed || !this.win || this.win.isDestroyed()) return;
+      const d = screen.getDisplayMatching(this.win.getBounds());
+      const key = `${d.id}|${d.size.width}x${d.size.height}|${d.scaleFactor}|${Math.round(d.displayFrequency)}`;
+      if (key === this._dispKey) return;
+      this._dispKey = key;
+      this._applyFilters(false).catch(() => {});
+    }, 500);
   }
 
   _scheduleSync() {
@@ -472,7 +484,6 @@ class PlayerSession {
     this._barsDone = false;
     this.bars = null;
     this.ai = null;
-    this._budget = 1;
     if (!sameTitle) this.screen = SF.sanitizeScreen(this._screenFor(cur.itemId));
     this.endHandled = false;
     this.state = {};
@@ -518,7 +529,7 @@ class PlayerSession {
     const s = this.ctx.settings();
     return {
       screen: this.screen, titleScreen: !!(this.current && this.current.itemId && s.titleScreen[this.current.itemId]),
-      sub: this.sub, fx: this.fx, bars: this.bars, ai: this.ai,
+      sub: this.sub, fx: this.fx, bars: this.bars, ai: this.ai, fpsList: this.fpsList || null,
     };
   }
 
@@ -595,6 +606,7 @@ class PlayerSession {
       this._crop = null;
       this._applied = {};
       this._steps = 0;
+      this._resyncAt = 0;
       this.applyVideo(this.video, { silent: true });
       this._applyScreen();
       this._applyAudioFx();
@@ -684,7 +696,7 @@ class PlayerSession {
   }
 
   // Decide o motor de IA (RTX/Vulkan) e a resolução de trabalho.
-  _rifeCtx(eff, w, h, silent) {
+  _rifeCtx(eff, w, h, silent, disp) {
     const rtx = this.ctx.rtx;
     const rtxInstalled = !!(rtx && rtx.installed());
     const wantRtx = eff.aiEngine === 'rtx' || (eff.aiEngine === 'auto' && rtxInstalled);
@@ -693,20 +705,24 @@ class PlayerSession {
       const modelKey = RTX_MODEL;
       if (rtx.engineReady(modelKey)) {
         const d = rtx.dirs();
-        // Vídeo mais largo que o motor comum: usa o motor ultrawide se já estiver pronto; senão, deixa
-        // para prepará-lo quando o player fechar (otimizar agora faria o vídeo travar).
-        const big = w > 1920 || h > 1088;
-        const ready = rtx.engineReady(modelKey + WIDE);
-        // Carga equivalente para a placa: depende de quantos quadros a IA cria, não só do FPS final.
-        const load = eff.targetFps * aiLoad(this.state['container-fps'], eff.targetFps);
-        const wide = big && ready && ['auto', 'native'].includes(eff.aiRes) && wideFits(rtx.engineInfo(modelKey + WIDE), w, h, load, this._budget);
-        if (big && !ready && wideWorth(rtx.engineInfo(modelKey), w, h, load)) this._wantWide = modelKey + WIDE;
-        const info = rtx.engineInfo(wide ? modelKey + WIDE : modelKey) || {};
-        const budget = wide ? Infinity : budgetMP(info, load) * this._budget;
+        const src = this.state['container-fps'];
+        const dims = fullDims(w, h, disp.w, disp.h, disp.cover);
+        const opts = { upscaler: eff.upscaler, deep: disp.deep, limit: rtx.limit };
+        const list = fpsChoices(rtx.engineInfo(modelKey), dims, src, disp.hz, opts);
+        this.fpsList = list;
+        if (!list.length) {
+          if (!silent || !this._bigWarned) this._toast('Sua placa não consegue criar quadros neste vídeo sem perder imagem, então ele toca nos quadros originais.', 'info');
+          this._bigWarned = true;
+          return { off: true };
+        }
+        // Acima do que a placa sustenta, cai o FPS; a resolução é sempre a do arquivo.
+        const want = eff.targetFps;
+        eff.targetFps = [...list].reverse().find((f) => f <= want) || list[0];
         return {
           engine: 'rtx',
-          dims: processDims(w, h, eff.aiRes, 'rtx', { wide, budget }),
-          rtx: { dir: d.base, dll: d.dll, engines: d.engines, cuda: d.cuda, model: RTX_MODELS[modelKey], fp16: info.fp16 !== false, wide },
+          dims,
+          load: gpuLoad(rtx.engineInfo(modelKey), dims, src, smoothTarget(src, eff.targetFps, disp.hz), opts),
+          rtx: { dir: d.base, dll: d.dll, engines: d.engines, models: d.models, cuda: d.cuda, model: RTX_MODELS[modelKey] },
         };
       }
       if (!this._buildAsked) this._buildAsked = new Set();
@@ -726,7 +742,7 @@ class PlayerSession {
       }
       return { off: true };
     }
-    return { engine: 'vulkan', dims: processDims(w, h, eff.aiRes, 'vulkan') };
+    return { engine: 'vulkan', dims: vulkanDims(w, h, eff.aiRes) };
   }
 
   async _applyFilters(force, silent = true) {
@@ -738,27 +754,32 @@ class PlayerSession {
     const crop = this.screen.mode !== 'original' && this.bars && dec && this.bars.crop && this.bars.crop.w <= dec.w ? this.bars.crop : null;
     const srcW = dec && (crop ? crop.w : dec.w);
     const srcH = dec && (crop ? crop.h : dec.h);
-    let displayW = 0, displayH = 0;
+    let displayW = 0, displayH = 0, hz = 60;
     if (this.win && !this.win.isDestroyed()) {
       const d = screen.getDisplayMatching(this.win.getBounds());
+      this._dispKey = `${d.id}|${d.size.width}x${d.size.height}|${d.scaleFactor}|${Math.round(d.displayFrequency)}`;
       displayW = Math.round(d.size.width * d.scaleFactor);
       displayH = Math.round(d.size.height * d.scaleFactor);
       // Mais FPS do que o monitor mostra seria trabalho jogado fora.
-      const hz = d.displayFrequency || 60;
+      hz = d.displayFrequency || 60;
       if (eff.targetFps > hz + 2) eff.targetFps = Math.max(60, Math.round(hz));
-      eff.targetFps = smoothTarget(this.state['container-fps'], eff.targetFps, hz);
     }
+    const cover = ['balanced', 'fill'].includes(this.screen.mode);
+    this.fpsList = null;
     let rife = null;
     let effForVf = eff;
     if (eff.motion === 'rife') {
-      rife = this._rifeCtx(eff, srcW, srcH, silent);
+      rife = this._rifeCtx(eff, srcW, srcH, silent, { w: displayW, h: displayH, hz, cover, deep: isDeep(dec) });
       if (rife.wait || rife.off) { rife = null; effForVf = { ...eff, motion: 'off' }; }
     }
+    const step = eff.targetFps; // opção do menu; o valor exato pode ser 125 no lugar de 120
+    eff.targetFps = smoothTarget(this.state['container-fps'], step, hz);
+    if (effForVf !== eff) effForVf.targetFps = eff.targetFps;
     if (rife) rife.crop = crop;
     // O que chega ao upscale da NVIDIA é a saída da IA (pode ter sido reduzida).
     const out = rife && rife.dims ? rife.dims : { w: srcW, h: srcH };
-    const { vf, hwdec, notes, vsr } = VP.buildFilters(effForVf, { videoW: out.w, videoH: out.h, displayW, displayH, cover: ['balanced', 'fill'].includes(this.screen.mode), rife }, this.statusFile);
-    this.ai = rife && rife.dims ? { w: rife.dims.w, h: rife.dims.h, fps: Math.round(eff.targetFps), load: eff.targetFps * aiLoad(this.state['container-fps'], eff.targetFps), engine: rife.engine, full: !rife.dims.scaled } : null;
+    const { vf, hwdec, notes, vsr } = VP.buildFilters(effForVf, { videoW: out.w, videoH: out.h, displayW, displayH, cover, rife }, this.statusFile);
+    this.ai = rife && rife.dims ? { w: rife.dims.w, h: rife.dims.h, fps: Math.round(eff.targetFps), step, load: rife.load, engine: rife.engine, full: !rife.dims.scaled } : null;
     this._sendPrefs();
     // Com a IA ligada as tarjas já saem no filtro; sem ela, o corte é feito na hora de desenhar.
     const cut = crop && !rife ? `${Math.floor(crop.w * vsr)}x${Math.floor(crop.h * vsr)}+0+${Math.ceil(crop.y * vsr)}` : '';
@@ -779,9 +800,22 @@ class PlayerSession {
         await this.ipc.safe('set_property', 'vf', '');
         if (!silent) this._toast('Não foi possível aplicar o filtro de vídeo: ' + e.message, 'warn');
       }
-      if (rife) this._watchRifeStatus();
+      if (rife) { this._watchRifeStatus(); await this._resync(); }
     }
     if (!silent) for (const n of notes) this._toast(n, 'warn');
+  }
+
+  /**
+   * Recomeça do ponto atual. Ao ligar a IA com o vídeo andando, o som seguia enquanto o motor carregava;
+   * a imagem ficava para trás e a placa corria para alcançar, perdendo quadros por vários segundos.
+   * Depois de um seek o mpv espera o primeiro quadro pronto e solta som e imagem juntos.
+   */
+  async _resync() {
+    const st = this.state;
+    if (this.closed || st.pause || st['eof-reached'] || st['time-pos'] == null) return;
+    this._filterAt = Date.now();
+    this._lastDrop = null;
+    await this.ipc.safe('seek', 0, 'relative+exact');
   }
 
   _applyScreen() {
@@ -815,7 +849,7 @@ class PlayerSession {
     // Minimizado/oculto o mpv não exibe quadros: isso não é lentidão da placa.
     const hidden = !this.win || this.win.isDestroyed() || this.win.isMinimized() || !this.win.isVisible() || st['window-minimized'];
     const idle = hidden || eff.motion !== 'rife' || !eff.aiAdaptive || st.pause || st['paused-for-cache'] || st.seeking || st['eof-reached'];
-    if (idle || this._lastDrop == null || Date.now() - (this._filterAt || 0) < 15000 || (this._steps || 0) >= 6) {
+    if (idle || this._lastDrop == null || Date.now() - (this._filterAt || 0) < 6000 || (this._steps || 0) >= 6) {
       this._lastDrop = drops;
       this._bad = 0;
       return;
@@ -825,10 +859,12 @@ class PlayerSession {
     const vfFps = Number(st['estimated-vf-fps']) || 0;
     const target = this.ai ? this.ai.fps : eff.targetFps;
     if (!this.ai) return; // a IA não está ligada neste vídeo
-    const slow = delta >= 4 || (vfFps > 0 && vfFps < target * 0.85);
+    const slow = delta >= 3 || (vfFps > 0 && vfFps < target * 0.96);
     this._bad = slow ? (this._bad || 0) + 1 : Math.max(0, (this._bad || 0) - 1);
-    if (this._bad >= 3) {
+    if (this._bad >= 2) {
       this._bad = 0;
+      // Um tropeço isolado (outro programa usou a placa) não é motivo para baixar o FPS: primeiro realinha.
+      if (Date.now() - (this._resyncAt || 0) > 60000) { this._resyncAt = Date.now(); console.log('[ia] realinhando'); this._resync(); return; }
       this._steps = (this._steps || 0) + 1;
       this._stepDown();
     }
@@ -839,20 +875,19 @@ class PlayerSession {
     const t = this.tune;
     const dec = this.state['video-dec-params'] || {};
     const h = dec.dh || dec.h || 0;
-    const procH = processDims(dec.dw || dec.w, h, eff.aiRes, 'vulkan');
+    const procH = vulkanDims(dec.dw || dec.w, h, eff.aiRes);
     let msg = null;
     if (eff.upscaler.startsWith('anime4k') && eff.anime4kQuality === 'hq') { t.anime4kQuality = 'fast'; msg = 'Anime4K passou para o modo leve.'; }
-    // No motor RTX, trocar de modelo exigiria otimizar outro (minutos): mexe em FPS/resolução antes.
+    // No motor RTX só o FPS cede: reduzir a resolução estragaria a imagem.
     const rtxOn = !!(this.ctx.rtx && this.ctx.rtx.installed() && eff.aiEngine !== 'vulkan');
     if (msg) { /* já decidido */ }
-    else if (rtxOn && this._budget > 0.55 && this.ai && this.ai.w * this.ai.h > 0.65e6) {
-      // Encolhe a partir do tamanho atual (o cálculo pode ter sobrado e não estar limitando nada).
-      t.aiRes = 'auto';
-      const free = budgetMP(this.ctx.rtx.engineInfo(RTX_MODEL), this.ai.load);
-      this._budget = Math.min(this._budget, ((this.ai.w * this.ai.h) / 1e6) / free) * 0.75;
-      msg = 'a IA passou a trabalhar numa resolução menor; a imagem continua sendo ampliada.';
+    else if (rtxOn && this.ai && this.ai.step > 60) {
+      const lower = (this.fpsList || [60]).filter((f) => f < this.ai.step).pop() || 60;
+      // Vale para os próximos vídeos até fechar o app: assim eles já começam no FPS que a placa aguenta.
+      if (this.ai.load) this.ctx.rtx.limit = Math.min(this.ctx.rtx.limit, this.ai.load * 0.97);
+      t.targetFps = lower;
+      msg = `a placa não sustentou ${this.ai.fps} FPS neste vídeo, então baixei para ${lower}. A imagem continua na resolução do arquivo.`;
     }
-    else if (rtxOn && this.ai && this.ai.fps > 60) { t.targetFps = 60; this._budget = 1; msg = `a placa não sustentou ${this.ai.fps} FPS neste vídeo; baixei para 60.`; }
     else if (!rtxOn && eff.rifeModel === 'quality') { t.rifeModel = 'balanced'; msg = 'IA trocada para o modelo equilibrado.'; }
     else if (!rtxOn && procH && procH.h > 1080 && eff.aiRes !== '720' && eff.aiRes !== '1080') { t.aiRes = '1080'; msg = 'A IA passou a trabalhar em 1080p.'; }
     else if (!rtxOn && eff.rifeModel === 'balanced') { t.rifeModel = 'fast'; msg = 'IA trocada para o modelo rápido.'; }
@@ -998,7 +1033,7 @@ class PlayerSession {
       }
       case 'set-video': {
         for (const k of Object.keys(cmd.patch || {})) delete this.tune[k];
-        if (['motion', 'aiEngine', 'targetFps', 'rifeModel', 'aiRes'].some((k) => k in (cmd.patch || {}))) { this.tune = {}; this._budget = 1; this._steps = 0; }
+        if (['motion', 'aiEngine', 'targetFps', 'rifeModel', 'aiRes'].some((k) => k in (cmd.patch || {}))) { this.tune = {}; this._steps = 0; if (this.ctx.rtx) this.ctx.rtx.limit = Infinity; }
         // Fluidez é escolha para a placa, não para o filme: fica valendo para os próximos vídeos.
         const flu = Object.fromEntries(Object.entries(cmd.patch || {}).filter(([k]) => ['motion', 'targetFps', 'rifeModel', 'aiEngine', 'aiRes', 'aiAdaptive'].includes(k)));
         if (Object.keys(flu).length) {
@@ -1107,9 +1142,9 @@ class PlayerSession {
     }
     setTimeout(() => { if (proc && proc.exitCode === null) { try { proc.kill(); } catch (_) { /* ok */ } } }, 1500);
     clearTimeout(this._syncTimer);
+    clearTimeout(this._dispTimer);
     try { screen.removeListener('display-metrics-changed', this._onDisplayChange); } catch (_) { /* ok */ }
     try { if (this.win && !this.win.isDestroyed()) { this.win.removeAllListeners(); this.win.destroy(); } } catch (_) { /* ok */ }
-    if (this._wantWide && this.ctx.prepareWide) this.ctx.prepareWide(this._wantWide);
     this.ctx.onClosed(this);
   }
 }

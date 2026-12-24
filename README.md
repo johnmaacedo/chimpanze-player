@@ -27,7 +27,7 @@ Point Chimpanzé Player at your movie, series and anime folders and it becomes a
 - **Streaming-style library:** Home, Movies, Series and Anime, with "Continue watching", "Recently added", "Top rated", genres and search.
 - **Automatic covers and info** from IMDb, AniList, TVmaze and Apple TV (TMDB key optional). Fix a title, change the cover or register it by hand when needed.
 - **Episodes and resume:** seasons, specials, next episode countdown and resume from where you stopped.
-- **Smooth 60 to 144 FPS** on NVIDIA RTX: frame interpolation (RIFE) accelerated with TensorRT, with automatic adjustment against stutters.
+- **Smooth 60 to 144 FPS** on NVIDIA RTX: frame interpolation (RIFE) accelerated with TensorRT. The picture stays at the file's own resolution; if the card can't keep up, the FPS drops, never the image.
 - **Everything on right-click:** screen, image, sound, subtitles and FPS change while the video plays.
 - **Ultrawide:** black bars are cropped automatically, with modes to fill the screen.
 - **Subtitles:** drag a file onto the video, change the style, fix the timing, show two at once.
@@ -59,7 +59,7 @@ Aponte o Chimpanzé Player para as suas pastas de filmes, séries e animes e ele
 - **Biblioteca estilo streaming:** Início, Filmes, Séries e Animes, com "Continuar assistindo", "Adicionados recentemente", "Mais bem avaliados", gêneros e busca.
 - **Capas e informações automáticas** do IMDb, AniList, TVmaze e Apple TV (chave do TMDB opcional). Corrija um título, troque a capa ou cadastre à mão quando precisar.
 - **Episódios e retomada:** temporadas, especiais, contagem para o próximo episódio e volta de onde parou.
-- **De 60 a 144 FPS** na NVIDIA RTX: interpolação de quadros (RIFE) acelerada por TensorRT, com auto-ajuste contra travadas.
+- **De 60 a 144 FPS** na NVIDIA RTX: interpolação de quadros (RIFE) acelerada por TensorRT. A imagem fica na resolução do arquivo; se a placa não acompanhar, baixa o FPS, nunca a imagem.
 - **Tudo no botão direito:** tela, imagem, som, legendas e FPS mudam com o vídeo tocando.
 - **Ultrawide:** as tarjas pretas são cortadas sozinhas, com modos para preencher a tela.
 - **Legendas:** arraste o arquivo para o vídeo, mude o estilo, acerte a sincronia, mostre duas ao mesmo tempo.
@@ -105,9 +105,10 @@ Electron 44 (Windows). Ponto de entrada: `src/main/main.js`.
 
 - `src/main/`: biblioteca (`library.js`), metadados (`metadata.js`), player mpv via IPC (`player.js`, `mpv-ipc.js`), perfil de vídeo e RIFE (`video-profile.js`), motor RTX/TensorRT (`rtx.js`), qBittorrent (`qbit.js`), fontes e bloqueador (`sources.js`), Prowlarr, configurações.
 - `src/preload/`: pontes seguras para a interface. `src/renderer/`: interface.
+- `tools/rife-fullres.js`: gera o modelo RIFE que calcula o movimento em tamanho reduzido e monta o quadro na resolução cheia (`models/full/`), a partir do `rife_v4.26.onnx` (v2) do projeto vs-mlrt.
 - `build/`: ícone e `installer.nsh` (instala o qBittorrent via winget).
 
-Binários grandes que não estão no repositório (copie de `%LOCALAPPDATA%\Programs\ChimpanzePlayer\resources\` para `resources/`): `mpv/`, `vs/python/`, `vs/rife/`, `vs/rtx/` (`vstrt.dll`, `trtexec.exe`, `7zr.exe`, `models/rife_v2/*.onnx`) e `elevate.exe`.
+Binários grandes que não estão no repositório (copie de `%LOCALAPPDATA%\Programs\ChimpanzePlayer\resources\` para `resources/`): `mpv/`, `vs/python/`, `vs/rife/`, `vs/rtx/` (`vstrt.dll`, `trtexec.exe`, `7zr.exe`, `models/full/rife_v2/*.onnx`) e `elevate.exe`.
 
 ```
 npm install

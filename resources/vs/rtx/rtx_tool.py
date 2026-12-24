@@ -1,7 +1,7 @@
 # Chimpanze Player - ferramenta do motor RTX (TensorRT completo via vs-mlrt, mesmo caminho do SVP).
 # Uso:
 #   python rtx_tool.py check <dir>
-#   python rtx_tool.py build <dir> <modelo> [wide]   (wide = vídeos mais largos que 1920, até 2560x1440)
+#   python rtx_tool.py build <dir> <modelo> <pasta dos modelos> [pasta do motor]   (se o motor já existe, só mede de novo)
 # A última linha impressa em stdout é sempre um JSON com o resultado.
 import json
 import os
@@ -13,6 +13,20 @@ import traceback
 def emit(obj):
     sys.stdout.write("\n" + json.dumps(obj) + "\n")
     sys.stdout.flush()
+
+
+def gpu_busy():
+    # Uso da placa por outros programas: com ela ocupada a medida de velocidade sai baixa.
+    try:
+        import subprocess
+        out = []
+        for _ in range(4):
+            r = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits", "-i", "0"], capture_output=True, text=True, timeout=10, creationflags=0x08000000)
+            out.append(int(r.stdout.strip().splitlines()[0]))
+            time.sleep(0.4)
+        return sorted(out)[1]
+    except Exception:
+        return -1
 
 
 def main():
@@ -35,16 +49,17 @@ def main():
         return
 
     model_name = sys.argv[3]
-    wide = len(sys.argv) > 4 and sys.argv[4] == "wide"
+    engines = sys.argv[5] if len(sys.argv) > 5 else os.path.join(base, "engines")
     if base not in sys.path:
         sys.path.insert(0, base)
     import vsmlrt
+    vsmlrt.models_path = sys.argv[4]
     from fractions import Fraction
 
     backend = vsmlrt.Backend.TRT(
         fp16=True, output_format=1, device_id=0, num_streams=3, use_cuda_graph=True,
-        static_shape=False, min_shapes=(64, 64), opt_shapes=(2560, 1080) if wide else (1920, 1080), max_shapes=(2560, 1440) if wide else (1920, 1088),
-        engine_folder=os.path.join(base, "engines"),
+        static_shape=False, min_shapes=(64, 64), opt_shapes=(2560, 1080), max_shapes=(3440, 1440),
+        engine_folder=engines,
     )
     model = getattr(vsmlrt.RIFEModel, model_name)
 
@@ -79,23 +94,34 @@ def main():
     t0 = time.time()
     results = {}
     broken = 0
-    for (w, h) in (((2560, 1080), (1920, 1080)) if wide else ((1920, 1080), (1280, 720))):
-        n = 120
-        src = test_clip(w, h, n + 8)
-        out = vsmlrt.RIFE(src, multi=Fraction(5, 2), model=model, backend=backend, video_player=True, _implementation=2)
+    # O TensorRT escolhe o caminho mais rápido cronometrando: com a placa ocupada ele escolhe mal.
+    busy_build = gpu_busy()
+    # Constrói (ou carrega) antes de olhar o uso da placa, senão ele contaria o próprio preparo.
+    vsmlrt.RIFE(test_clip(1920, 1080, 8), multi=Fraction(5), model=model, backend=backend, video_player=True, _implementation=2).get_frame(1)
+    build = round(time.time() - t0, 1)
+    time.sleep(1.5)
+    busy = gpu_busy()
+    for (w, h) in ((1920, 1080), (2560, 1080), (3440, 1440)):
+        n = 150
+        rounds = 3
+        src = test_clip(w, h, rounds * n // 5 + 12)
+        out = vsmlrt.RIFE(src, multi=Fraction(5), model=model, backend=backend, video_player=True, _implementation=2)
         out.get_frame(1)  # constrói/carrega o motor
-        out = out[2:2 + n]
-        t = time.time()
-        # Pede vários quadros em paralelo, como o player faz.
-        for _ in out.frames(prefetch=8, backlog=16):
-            pass
-        dt = time.time() - t
-        results[f"{w}x{h}"] = round(n / dt, 1) if dt > 0 else 0
-        broken += broken_frames(out, 60)
+        best = 0
+        for k in range(rounds):
+            # Trecho novo a cada volta: repetir o mesmo leria quadros prontos da memória.
+            first = 5 + k * n
+            t = time.time()
+            # Pede vários quadros em paralelo, como o player faz. 4 de cada 5 são criados pela IA.
+            for _ in out[first:first + n].frames(prefetch=8, backlog=16):
+                pass
+            best = max(best, n * 0.8 / max(time.time() - t, 1e-3))
+        results[f"{w}x{h}"] = round(best, 1)
+        broken += broken_frames(out[5:], 40)
     if broken:
         emit({"ok": False, "error": "A IA entregou %d quadros vazios no teste." % broken, "fps": results, **info})
         return
-    emit({"ok": True, "model": model_name, "fp16": True, "build_seconds": round(time.time() - t0, 1), "fps": results, **info})
+    emit({"ok": True, "model": model_name, "fp16": True, "build_seconds": build, "busy_build": busy_build, "busy": busy, "fps": results, **info})
 
 
 if __name__ == "__main__":

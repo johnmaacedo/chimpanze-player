@@ -6,15 +6,10 @@ const load = Module._load;
 Module._load = (r, ...a) => (r === 'electron' ? { app: { isPackaged: false, getPath: () => require('os').tmpdir() }, net: {} } : load(r, ...a));
 const { decideCrop, sanitizeScreen } = require('../src/main/screen-fit');
 const { sanitizeSub, subProps, SUB_PRESETS } = require('../src/main/subtitles');
-const { budgetMP, processDims } = require('../src/main/rtx');
 const VP = require('../src/main/video-profile');
 
 const s = (list) => list.map(([w, h, x, y]) => ({ w, h, x, y }));
 const rep = (n, c) => Array.from({ length: n }, () => c);
-// Medidas reais nesta placa (RTX 5070).
-const BAL = { fps: { '1920x1080': 131.8, '1280x720': 201.3 } };
-const QUA = { fps: { '1920x1080': 98.4, '1280x720': 165.8 } };
-
 test('tarjas de Origem: 1920x960, ignorando cenas escuras', () => {
   const r = decideCrop(s([...rep(13, [1920, 960, 0, 60]), [1904, 960, 16, 60], [440, 436, 110, 390], [106, -1078, 1032, 1080], [896, 324, 106, 628]]), 1920, 1080);
   assert.deepEqual(r.crop, { x: 0, y: 60, w: 1920, h: 960 });
@@ -33,28 +28,6 @@ test('poucas amostras boas: não arrisca', () => {
 test('corte sempre em número par (exigência do vídeo 4:2:0)', () => {
   const { crop } = decideCrop(s(rep(8, [1920, 803, 0, 139])), 1920, 1080);
   assert.equal(crop.y % 2 + crop.h % 2, 0);
-});
-test('60 FPS: 1080p inteiro em qualquer modelo', () => {
-  assert.equal(processDims(1920, 1080, 'auto', 'rtx', { budget: budgetMP(BAL, 60) }).scaled, false);
-  assert.equal(processDims(1920, 1080, 'auto', 'rtx', { budget: budgetMP(QUA, 60) }).scaled, false);
-});
-test('120 FPS: reduz a área só o necessário e mantém a proporção', () => {
-  const d = processDims(1920, 1080, 'auto', 'rtx', { budget: budgetMP(BAL, 120) });
-  assert.ok(d.scaled && d.h >= 780 && d.h <= 960, JSON.stringify(d));
-  assert.ok(Math.abs(d.w / d.h - 16 / 9) < 0.02);
-});
-test('sem medida da placa: não limita', () => {
-  assert.equal(processDims(1920, 1080, 'auto', 'rtx', { budget: budgetMP({}, 120) }).scaled, false);
-});
-test('ultrawide: motor comum reduz para 1920, o motor largo mantém 2538', () => {
-  assert.equal(processDims(2538, 1080, 'auto', 'rtx', { budget: Infinity }).w, 1920);
-  assert.deepEqual(processDims(2538, 1080, 'auto', 'rtx', { budget: Infinity, wide: true }), { w: 2538, h: 1080, scaled: false });
-});
-test('nenhuma combinação passa do limite do motor', () => {
-  for (const [w, h] of [[3840, 2160], [2538, 1080], [1440, 1080], [1080, 1920], [4096, 1716], [1920, 1088]]) for (const res of ['auto', 'native', '1080', '720']) for (const wide of [false, true]) {
-    const d = processDims(w, h, res, 'rtx', { wide, budget: 1.5 });
-    assert.ok(d.w <= (wide ? 2560 : 1920) && d.h <= (wide ? 1440 : 1088), `${w}x${h} ${res} ${wide} -> ${d.w}x${d.h}`);
-  }
 });
 test('escala do RTX VSR no ultrawide respeita largura e altura', () => {
   const v = VP.sanitizeVideo({ upscaler: 'rtx', motion: 'off' });
@@ -79,24 +52,60 @@ test('encaixe: valores inválidos voltam ao padrão', () => {
   assert.deepEqual(sanitizeScreen({ mode: 'x', zoom: 'a', aspect: 1 }), sanitizeScreen());
 });
 
-test('motor ultrawide só entra quando sustenta a resolução cheia', () => {
-  const { wideFits } = require('../src/main/rtx');
-  const info = { fps: { '2560x1080': 96, '1920x1080': 102 } };
-  assert.equal(wideFits(info, 2538, 1080, 60), true);
-  assert.equal(wideFits(info, 2538, 1080, 120), false);
-  assert.equal(wideFits(info, 2560, 1440, 60), false);
-  assert.equal(wideFits(info, 3840, 1600, 60), false);
-  assert.equal(wideFits(null, 2538, 1080, 60), false);
+const { smoothTarget, madePerSecond, fullDims, fpsChoices, isDeep, gpuLoad, speedAt } = require('../src/main/rtx');
+const RTX5070 = { fps: { '1920x1080': 166, '2560x1080': 144, '3440x1440': 69 } };
+test('a IA nunca reduz a imagem abaixo do arquivo ou da tela', () => {
+  for (const [w, h] of [[1280, 720], [1920, 804], [1920, 1080], [2538, 1080], [2560, 1440], [3440, 1440]]) {
+    // Inclusive num monitor menor que o vídeo (o vertical, por exemplo).
+    for (const [dw, dh] of [[3440, 1440], [1080, 1920], [0, 0]]) assert.deepEqual(fullDims(w, h, dw, dh, false), { w, h, scaled: false });
+  }
+  // 4K num monitor 1440p: só até o tamanho em que ele aparece.
+  assert.deepEqual(fullDims(3840, 2160, 3440, 1440, false), { w: 2560, h: 1440, scaled: true });
+  // 4K num monitor 4K: grande demais, então não liga a IA (em vez de reduzir).
+  assert.equal(fullDims(3840, 2160, 3840, 2160, false), null);
+  assert.deepEqual(fpsChoices(RTX5070, null, 24, 240), []);
+});
+test('a escolha não muda com a variação normal da medida', () => {
+  for (const k of [0.92, 1, 1.05]) {
+    const info = { fps: Object.fromEntries(Object.entries(RTX5070.fps).map(([s, v]) => [s, v * k])) };
+    assert.deepEqual(fpsChoices(info, { w: 2538, h: 1080 }, 25, 240), [60]);
+    assert.deepEqual(fpsChoices(info, { w: 1920, h: 1080 }, 24, 240), [60, 90]);
+    assert.deepEqual(fpsChoices(info, { w: 1920, h: 1080 }, 24, 240, { deep: true }), [60, 90]);
+  }
+});
+test('reconhece vídeo de 10 bits', () => {
+  for (const p of ['p010', 'yuv420p10', 'yuv420p10le', 'yuv444p12', 'p016']) assert.equal(isDeep({ pixelformat: p }), true, p);
+  for (const p of ['nv12', 'yuv420p', 'nv16', 'yuvj420p']) assert.equal(isDeep({ pixelformat: p }), false, p);
+  assert.equal(isDeep({ 'hw-pixelformat': 'p010', pixelformat: 'd3d11' }), true);
+  assert.equal(isDeep(null), false);
+});
+// Cada linha foi conferida com o vídeo tocando em tela cheia: o que está na lista rodou sem perder quadros.
+test('só oferece o FPS que a placa sustenta', () => {
+  const at = (w, h, src, hz = 240, o = {}) => fpsChoices(RTX5070, { w, h }, src, hz, o);
+  assert.deepEqual(at(2538, 1080, 25), [60]); // Lord of Mysteries (sai a 75): 100 perdeu quadros
+  assert.deepEqual(at(1920, 1080, 24, 240, { deep: true }), [60, 90]); // 10 bits: 120 às vezes trava ao abrir
+  assert.deepEqual(at(1920, 1080, 24), [60, 90]); // Mushoku: 120 perdeu quadros depois de meio minuto
+  assert.deepEqual(at(1920, 960, 23.976), [60, 90, 120]); // Origem
+  assert.deepEqual(at(1920, 1080, 24, 60), [60]);
+  const limit = gpuLoad(RTX5070, { w: 1920, h: 1080 }, 24, 96) * 0.97;
+  assert.deepEqual(at(1920, 1080, 24, 240, { limit }), [60], 'limite aprendido');
+  assert.deepEqual(fpsChoices({ fps: { '1920x1080': 40 } }, { w: 1920, h: 1080 }, 24, 240), []);
+  assert.deepEqual(fpsChoices(null, { w: 1920, h: 1080 }, 24, 240), []);
+  assert.ok(speedAt(RTX5070, 2240, 1080) < 166 && speedAt(RTX5070, 2240, 1080) > 144);
 });
 
 test('FPS final: múltiplo exato quando cabe no monitor', () => {
-  const { smoothTarget, aiLoad } = require('../src/main/rtx');
   assert.equal(smoothTarget(25, 120, 240), 125);
   assert.equal(smoothTarget(25, 120, 120), 120);
-  assert.equal(smoothTarget(25, 60, 240), 60);
+  assert.equal(smoothTarget(25, 60, 240), 75);
+  assert.equal(smoothTarget(25, 60, 60), 60);
   assert.equal(smoothTarget(23.976, 120, 120), 119.88);
   assert.equal(smoothTarget(24000 / 1001, 60, 60), 60);
   assert.equal(smoothTarget(undefined, 120, 240), 120);
-  assert.equal(aiLoad(23.976, 60), 1);
-  assert.ok(aiLoad(25, 120) > 1.15 && aiLoad(30, 60) < 0.7);
+  assert.equal(smoothTarget(24, 90, 240), 96);
+  assert.equal(smoothTarget(25, 90, 240), 100);
+  assert.equal(smoothTarget(30, 90, 240), 90);
+  assert.equal(madePerSecond(23.976, 60), 48);
+  assert.equal(madePerSecond(25, 125), 100);
+  assert.equal(madePerSecond(30, 60), 30);
 });

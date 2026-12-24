@@ -15,10 +15,10 @@ const DEFAULT_VIDEO = Object.freeze({
   rtxHdr: false,
   motion: 'rife',            // off (original) | rife (60 FPS com IA)
   targetFps: 60,             // 60 | 72 | 90 | 120 | 144
-  rifeModel: 'balanced',     // só no motor Vulkan: fast | balanced | quality (o RTX usa sempre o RIFE 4.26)
+  rifeModel: 'balanced',     // só no motor Vulkan: fast | balanced | quality
   aiEngine: 'auto',          // auto | rtx | vulkan
-  aiRes: 'auto',             // auto | native | 1080 | 720  (resolução em que a IA trabalha)
-  aiAdaptive: true,          // reduz a carga automaticamente se houver travadas
+  aiRes: 'auto',             // só no motor Vulkan: auto | native | 1080 | 720 (o RTX mantém a resolução do arquivo)
+  aiAdaptive: true,          // baixa o FPS sozinho se a placa não acompanhar (nunca a resolução)
 });
 
 const PRESETS = {
@@ -58,7 +58,7 @@ function sanitizeVideo(v) {
   if (!['auto', 'rtx', 'vulkan'].includes(o.aiEngine)) o.aiEngine = 'auto';
   if (!['auto', 'native', '1080', '720'].includes(String(o.aiRes))) o.aiRes = 'auto';
   o.aiRes = String(o.aiRes);
-  o.aiAdaptive = o.aiAdaptive !== false;
+  o.aiAdaptive = true; // sem isto o vídeo travaria; a opção de desligar saiu do menu
   return o;
 }
 
@@ -110,7 +110,7 @@ function pyStr(s) {
 }
 
 // Gera o script VapourSynth de interpolação por IA.
-// opts: { engine: 'rtx' | 'vulkan', dims: {w,h}|null, rtx: { dir, dll, engines, cuda, model, fp16 } }
+// opts: { engine: 'rtx' | 'vulkan', dims: {w,h}|null, rtx: { dir, dll, engines, models, cuda, model } }
 function writeRifeScript(v, statusFile, opts = {}) {
   const rt = vsRuntime();
   const engine = opts.engine === 'rtx' ? 'rtx' : 'vulkan';
@@ -128,8 +128,6 @@ ENGINE = ${pyStr(engine)}
 PW = ${dims ? Math.round(dims.w) : 0}
 PH = ${dims ? Math.round(dims.h) : 0}
 CROP = ${JSON.stringify(opts.crop ? [opts.crop.x, opts.crop.y, opts.crop.w, opts.crop.h].map(Math.round) : [])}
-SHAPE = ${r.wide ? '(2560, 1440)' : '(1920, 1088)'}
-OPT = ${r.wide ? '(2560, 1080)' : '(1920, 1080)'}
 
 def status(msg):
     try:
@@ -182,10 +180,8 @@ try:
         RGBFMT = vs.RGBH if ENGINE == "rtx" else vs.RGBS
         matrix = "709" if clip.height >= 600 else "170m"
         if PW > 0 and PH > 0 and (PW != clip.width or PH != clip.height):
-            rgb = core.resize.Bicubic(clip, width=PW, height=PH, format=RGBFMT, matrix_in_s=matrix)
-        else:
-            rgb = core.resize.Bicubic(clip, format=RGBFMT, matrix_in_s=matrix)
-        before_ai = rgb
+            clip = core.resize.Spline36(clip, width=PW, height=PH)
+        rgb = core.resize.Spline36(clip, format=RGBFMT, matrix_in_s=matrix)
         if ENGINE == "rtx":
             RTX = ${pyStr(r.dir || '')}
             if not hasattr(core, "trt"):
@@ -193,11 +189,12 @@ try:
             if RTX not in sys.path:
                 sys.path.insert(0, RTX)
             import vsmlrt
+            vsmlrt.models_path = ${pyStr(r.models || '')}
             # Mesmo caminho usado pelo SVP: TensorRT completo, RIFE v2 (a rede calcula a grade e o
             # preenchimento internamente) e FP16 de ponta a ponta.
             backend = vsmlrt.Backend.TRT(
                 fp16=True, output_format=1, device_id=0, num_streams=3, use_cuda_graph=True,
-                static_shape=False, min_shapes=(64, 64), opt_shapes=OPT, max_shapes=SHAPE,
+                static_shape=False, min_shapes=(64, 64), opt_shapes=(2560, 1080), max_shapes=(3440, 1440),
                 engine_folder=${pyStr(r.engines || '')})
             rgb = core.std.CopyFrameProps(rgb, scene_cuts(clip), props=["_SceneChangeNext"])
             rgb = vsmlrt.RIFE(rgb, multi=tgtf / srcf, model=vsmlrt.RIFEModel.${r.model || 'v4_22_lite'}, backend=backend, video_player=True, _implementation=2)
@@ -207,26 +204,27 @@ try:
                 core.std.LoadPlugin(path=${pyStr(rt.rifeDll)})
             rgb = core.rife.RIFE(rgb, model_path=${pyStr(modelPath)}, fps_num=tgtf.numerator, fps_den=tgtf.denominator, gpu_thread=3, uhd=(rgb.height > 1440))
             label = "Vulkan"
-        res = core.resize.Bicubic(rgb, format=fmt.id, matrix_s=matrix)
-        # Rede de proteção: se a IA falhar num quadro ele sai zerado, e zerado em YUV é VERDE na tela.
-        # U e V zerados juntos não existem em imagem de verdade; nesse caso mostra o quadro original.
-        plain = core.resize.Bicubic(before_ai, format=fmt.id, matrix_s=matrix)
-        cu, cv = [core.std.PlaneStats(core.resize.Point(core.std.ShufflePlanes(res, i, vs.GRAY), width=64, height=36, format=vs.GRAY8)) for i in (1, 2)]
-        # O original no mesmo instante, pedido junto com o da IA (depois o player já teria descartado).
+        res = core.resize.Spline36(rgb, format=fmt.id, matrix_s=matrix)
+        # O quadro do arquivo no mesmo instante, pedido junto com o da IA (depois o player já teria descartado).
         multi = tgtf / srcf
-        orig = plain
-        plain = core.std.FrameEval(core.std.BlankClip(orig, length=res.num_frames, keep=True), lambda n: orig[min(n * multi.denominator // multi.numerator, orig.num_frames - 1)])
+        up, down = multi.numerator, multi.denominator
+        orig = core.std.FrameEval(core.std.BlankClip(clip, length=res.num_frames, keep=True), lambda n: clip[min(n * down // up, clip.num_frames - 1)])
+        cu, cv = [core.std.PlaneStats(core.resize.Point(core.std.ShufflePlanes(res, i, vs.GRAY), width=64, height=36, format=vs.GRAY8)) for i in (1, 2)]
         failed = [0]
-        def guard(n, f):
+        def pick(n, f):
+            # Quadro que já existe no arquivo (e o último de cada cena) passa intacto, sem ida e volta de cor.
+            if n * down % up == 0 or f[0].props.get("_SceneChangeNext", 0):
+                return f[3]
+            # Rede de proteção: quadro vazio da IA tem U e V zerados, que é VERDE na tela.
             if f[1].props["PlaneStatsMin"] > 0 or f[2].props["PlaneStatsMin"] > 0:
                 return f[0]
             failed[0] += 1
             if failed[0] == 1:
                 status("falha|A IA entregou um quadro vazio; usei o original no lugar.")
             return f[3]
-        res = core.std.ModifyFrame(res, [res, cu, cv, plain], guard)
+        res = core.std.ModifyFrame(res, [res, cu, cv, orig], pick)
         out = core.std.AssumeFPS(res, fpsnum=tgtf.numerator, fpsden=tgtf.denominator)
-        status("ok|%s · %.3g → %.3g fps%s" % (label, float(srcf), float(tgtf), (" · IA em %dp" % rgb.height) if (PH and PH != clip.height) else ""))
+        status("ok|%s · %.3g → %.3g fps · %dx%d" % (label, float(srcf), float(tgtf), clip.width, clip.height))
 except Exception as e:
     status("erro|" + str(e)[:400])
     out = video_in
@@ -251,7 +249,7 @@ function buildFilters(v, ctx, statusFile) {
   if (v.motion === 'rife') {
     if (rifeAvailable() || (ctx.rife && ctx.rife.engine === 'rtx')) {
       const script = writeRifeScript(v, statusFile, ctx.rife || {});
-      parts.push(`vapoursynth=file=${mpvQuote(script)}:buffered-frames=8:concurrent-frames=${ctx.rife && ctx.rife.engine === 'rtx' ? 8 : 4}`);
+      parts.push(`vapoursynth=file=${mpvQuote(script)}:buffered-frames=${ctx.rife && ctx.rife.engine === 'rtx' ? '16:concurrent-frames=24' : '8:concurrent-frames=4'}`);
       hwdec = IS_WIN ? 'd3d11va-copy' : 'auto-copy-safe';
     } else {
       notes.push('Motor de interpolação por IA não encontrado nesta instalação.');

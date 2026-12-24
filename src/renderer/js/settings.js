@@ -55,14 +55,14 @@
       } else if (!st.nvidia) {
         rows.push(h('p', { class: 'sub' }, 'Nenhuma placa NVIDIA foi detectada. Use o motor Vulkan.'));
       } else if (st.installed) {
-        rows.push(h('p', { class: 'sub' }, `TensorRT ativo${st.device ? ' na ' + st.device : ''}. Cada modelo é otimizado para a sua placa uma única vez.`));
+        rows.push(h('p', { class: 'sub' }, `TensorRT ativo${st.device ? ' na ' + st.device : ''}. A IA é otimizada para a sua placa uma única vez.`));
         const kv = h('div', { class: 'kv' });
-        for (const k of ['quality']) {
+        for (const k of ['full']) {
           const e = st.engines[k];
           const txt = e && e.ok
-            ? `Pronto${e.fps && e.fps['1920x1080'] ? ` · ~${Math.round(e.fps['1920x1080'])} quadros/s em 1080p` : ''}${e.fp16 === false ? ' · FP32' : ' · FP16'}`
+            ? `Pronto${e.fps && e.fps['1920x1080'] ? ` · cria cerca de ${Math.round(e.fps['1920x1080'])} quadros por segundo em 1080p` : ''}`
             : e && e.error ? 'Falhou: ' + e.error : 'Ainda não otimizado';
-          kv.append(h('div', { class: 'k' }, 'IA (RIFE 4.26)'), h('div', null, txt,
+          kv.append(h('div', { class: 'k' }, 'IA de movimento'), h('div', null, txt,
             !(e && e.ok) ? h('button', { class: 'btn btn-xs btn-ghost', style: { marginLeft: '8px' }, disabled: !!st.busy, onclick: () => { window.chimp.rtx.build(k); App.toast('Otimizando… acompanhe o progresso aqui.', 'info'); } }, 'Otimizar agora') : null));
         }
         rows.push(kv);
@@ -231,12 +231,9 @@
         field('Upscale com IA', select([['none', 'Desligado'], ['rtx', 'NVIDIA RTX Video Super Resolution'], ['anime4k-a', 'Anime4K — Restaurar (fontes 1080p)'], ['anime4k-b', 'Anime4K — Suave (fontes 720p)'], ['anime4k-c', 'Anime4K — Limpar ruído (fontes SD)']], v.upscaler, (x) => set({ upscaler: x })),
           'RTX VSR só atua quando o vídeo tem resolução menor que a tela (ex.: 720p numa tela 1080p).'),
         field('Fluidez (FPS)', select([['off', 'Original (sem IA)'], ['60', '60 FPS'], ['90', '90 FPS'], ['120', '120 FPS'], ['144', '144 FPS']], v.motion === 'off' ? 'off' : v.targetFps, (x) => set(x === 'off' ? { motion: 'off' } : { motion: 'rife', targetFps: Number(x) })),
-          'Escolha um número que o seu monitor alcance. Quanto mais alto, menor a resolução em que a IA trabalha; o ajuste é automático.'),
+          'A imagem fica sempre na resolução do arquivo. Se a placa não sustentar esse número em algum vídeo, o player usa o FPS mais alto que ela aguenta.'),
         field('Motor da IA', select([['auto', 'Automático (RTX)'], ['rtx', 'RTX — TensorRT nos Tensor Cores'], ['vulkan', 'Vulkan — outras placas (pode travar)']], v.aiEngine, (x) => set({ aiEngine: x }))),
         v.aiEngine === 'vulkan' ? field('Modelo RIFE', select([['balanced', 'Equilibrado (recomendado)'], ['quality', 'Qualidade (mais pesado)']], v.rifeModel === 'quality' ? 'quality' : 'balanced', (x) => set({ rifeModel: x }))) : null,
-        field('Resolução da IA', select([['auto', 'Automática (a maior que a placa sustenta)'], ['native', 'Nativa do vídeo'], ['1080', '1080p'], ['720', '720p (mais leve)']], v.aiRes, (x) => set({ aiRes: x })),
-          'A IA cria os quadros nessa resolução; a imagem final continua sendo ampliada para a tela.'),
-        App.toggleRow('Auto-ajuste contra travadas', 'Se o vídeo começar a perder quadros, reduz a carga da IA automaticamente (só na sessão atual).', v.aiAdaptive !== false, (x) => set({ aiAdaptive: x })),
         App.toggleRow('Remover faixas (debanding)', 'Suaviza degradês com “escadinhas”, comum em streaming e animes.', v.deband, (x) => set({ deband: x })),
         h('div', { style: { marginTop: '14px' } }, h('button', { class: 'btn btn-sm btn-outline', onclick: async () => { await save({ video: App.state.defaultVideo }, 'Imagem restaurada ao padrão.'); App.navigate('settings', { section: 'video' }); } }, icon('restart'), 'Restaurar padrão de fábrica')))];
     },

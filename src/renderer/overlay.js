@@ -173,7 +173,7 @@
       if (video.upscaler === 'rtx') b.append(el('span', { class: 'badge' }, 'RTX'));
       if (video.upscaler.startsWith('anime4k')) b.append(el('span', { class: 'badge' }, 'Anime4K'));
       const live = video.motion === 'rife' && prefs.ai;
-      $('fps-n').textContent = live ? String(prefs.ai.fps) : video.motion === 'off' ? 'FPS' : String(video.targetFps);
+      $('fps-n').textContent = live ? String(prefs.ai.fps) : 'FPS';
       document.querySelector('.cbtn.fps').classList.toggle('live', !!live);
     }
   }
@@ -383,7 +383,7 @@
   const sheet = $('sheet'), view = $('sheet-view');
   let stack = []; // páginas abertas; a última é a visível
   let anchor = null; // { x, y } do botão direito ou { right, bottom } da barra
-  let holding = false; // arrastando um controle: não redesenhar embaixo do dedo
+  let holding = false; // botão do mouse apertado no menu: redesenhar agora perderia o clique ou o arraste
   let dirty = false;
 
   const PAGES = {
@@ -499,8 +499,8 @@
   }
   let refreshQ = null;
   function refreshSoon() { if (!isOpen() || refreshQ) return; refreshQ = setTimeout(() => { refreshQ = null; refresh(); }, 60); }
-  sheet.addEventListener('pointerdown', (e) => { if (e.target.matches('input[type=range], input[type=color]')) holding = true; });
-  addEventListener('pointerup', () => { if (holding) { holding = false; if (dirty) refreshSoon(); } });
+  sheet.addEventListener('pointerdown', () => { holding = true; });
+  for (const ev of ['pointerup', 'pointercancel', 'blur']) addEventListener(ev, () => { if (holding) { holding = false; if (dirty) refreshSoon(); } });
   sheet.addEventListener('contextmenu', (e) => { e.preventDefault(); e.stopPropagation(); if (stack.length > 1) back(); });
   addEventListener('resize', () => { if (isOpen()) place(); });
 
@@ -673,27 +673,30 @@
   function pageMotion(body) {
     if (!video) return;
     const hz = Math.round((info && info.displayHz) || 60);
-    const cur = video.motion === 'off' ? 'off' : video.targetFps;
-    const opt = (f) => [f, String(f), f > hz + 2, f > hz + 2 ? `Seu monitor mostra até ${hz} Hz` : `${f} quadros por segundo`];
+    const ai = prefs.ai;
+    const rtx = info && info.rtx;
+    const useRtx = rtx && rtx.installed && video.aiEngine !== 'vulkan';
+    // Com a IA ligada vale o que está rodando de fato, que pode ser menos do que foi pedido.
+    const cur = video.motion === 'off' ? 'off' : ai ? ai.step : video.targetFps;
+    const list = prefs.fpsList;
+    const opt = (f) => { const heavy = !!list && !list.includes(f) && f <= hz + 2; return [f, String(f), f > hz + 2 || heavy, f > hz + 2 ? `Seu monitor mostra até ${hz} Hz` : heavy ? 'Sua placa não sustenta neste vídeo sem perder imagem' : `${f} quadros por segundo`]; };
     body.append(seg([['off', 'Original'], opt(60), opt(90), opt(120), opt(144)], cur, (v) => { setVideo(v === 'off' ? { motion: 'off' } : { motion: 'rife', targetFps: v }, true); refresh(); }));
     const src = Number(S['container-fps']) || 0;
     if (video.motion === 'off') { body.append(el('div', { class: 'note' }, src ? `O vídeo toca nos ${dec(src, src % 1 ? 2 : 0)} quadros por segundo do arquivo.` : 'O vídeo toca como está no arquivo.')); return; }
-    const rtx = info && info.rtx;
-    const useRtx = rtx && rtx.installed && video.aiEngine !== 'vulkan';
-    const ai = prefs.ai;
-    if (ai) body.append(el('div', { class: 'note' }, `A IA está criando os quadros que faltam entre ${src ? dec(src, src % 1 ? 2 : 0) : '?'} e ${ai.fps}, ${ai.full ? 'na resolução cheia do vídeo' : `trabalhando em ${ai.w}×${ai.h} para a placa ter folga`}.`));
+    if (ai) body.append(el('div', { class: 'note' }, `A IA está criando os quadros que faltam entre ${src ? dec(src, src % 1 ? 2 : 0) : '?'} e ${ai.fps}, ${ai.full ? `na resolução do arquivo (${ai.w}×${ai.h})` : `em ${ai.w}×${ai.h}`}.${ai.step && Math.abs(ai.fps - ai.step) > 1 ? ` Uso ${ai.fps} no lugar de ${ai.step} porque é múltiplo exato do vídeo, e o movimento fica mais uniforme.` : ''}`));
+    const off = list && ai ? [60, 90, 120, 144].filter((f) => f <= hz + 2 && !list.includes(f)) : [];
+    if (off.length) body.append(el('div', { class: 'note' }, `${off.join(' e ')} ${off.length > 1 ? 'ficam desligados' : 'fica desligado'} neste vídeo: a placa só aguentaria reduzindo a imagem.`));
     else if (!useRtx && video.aiEngine !== 'vulkan') body.append(el('div', { class: 'note warn' }, 'O motor da IA ainda está sendo preparado. Até lá, o vídeo toca no original.'));
     const vf = Number(S['estimated-vf-fps']);
     if (ai && src && src >= ai.fps * 0.99) body.append(el('div', { class: 'note' }, `O arquivo já tem ${dec(src, 0)} FPS, então não há o que criar.`));
     const tuned = Object.keys(tuneState).length;
     if (tuned && tuneState.motion === 'off') body.append(el('div', { class: 'note warn' }, 'A placa não acompanhou neste vídeo, então voltei para o original. Escolha um FPS para tentar de novo.'));
-    else if (tuned) body.append(el('div', { class: 'note warn' }, 'O auto-ajuste aliviou a IA nesta sessão para o vídeo não travar.'));
+    else if (tuned) body.append(el('div', { class: 'note warn' }, 'Baixei o FPS neste vídeo para ele não travar. A imagem continua na resolução do arquivo.'));
     if (!useRtx) body.append(sec('Modelo da IA', seg([['fast', 'Leve'], ['balanced', 'Equilibrado'], ['quality', 'Qualidade']], video.rifeModel, (v) => { setVideo({ rifeModel: v }, true); refresh(); }),
       el('div', { class: 'note' }, 'Quanto mais leve, menos a placa trabalha e mais simples fica o movimento criado.')));
-    body.append(sec('Resolução da IA', seg([['auto', 'Automática'], ['native', 'Cheia'], ['1080', '1080p'], ['720', '720p']], video.aiRes, (v) => { setVideo({ aiRes: v }, true); refresh(); }),
-      el('div', { class: 'note' }, 'Na automática, uso a maior resolução que a sua placa aguenta com folga. A imagem final continua do tamanho da tela.')));
-    body.append(sec(null, toggle('Aliviar sozinho se travar', 'Reduz a IA quando o vídeo começa a perder quadros.', video.aiAdaptive, (v) => setVideo({ aiAdaptive: v }, true)),
-      el('div', { class: 'row' }, el('div', null, 'Motor'), select([['auto', 'Automático'], ['rtx', 'RTX (Tensor Cores)'], ['vulkan', 'Vulkan (mais lento)']], video.aiEngine, (v) => { setVideo({ aiEngine: v }, true); refresh(); }))));
+    if (video.aiEngine === 'vulkan') body.append(sec('Resolução da IA', seg([['auto', 'Automática'], ['native', 'Cheia'], ['720', '720p']], video.aiRes, (v) => { setVideo({ aiRes: v }, true); refresh(); }),
+      el('div', { class: 'note' }, 'Fora do motor RTX, uma resolução menor deixa a imagem menos nítida.')));
+    body.append(sec(null, el('div', { class: 'row' }, el('div', null, 'Motor'), select([['auto', 'Automático'], ['rtx', 'RTX (Tensor Cores)'], ['vulkan', 'Vulkan (mais lento)']], video.aiEngine, (v) => { setVideo({ aiEngine: v }, true); refresh(); }))));
     if (vf) body.append(el('div', { class: 'note' }, `Saindo agora: ${dec(vf)} quadros por segundo. Monitor: ${hz} Hz.`));
   }
   function select(options, value, onpick) {
