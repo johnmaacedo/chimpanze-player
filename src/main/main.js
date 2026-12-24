@@ -6,7 +6,8 @@ const { app, BrowserWindow, ipcMain, dialog, shell, screen, Menu, nativeTheme } 
 
 // Dados em pasta com nome ASCII (evita problemas com componentes nativos).
 app.setName('Chimpanzé Player');
-app.setPath('userData', path.join(app.getPath('appData'), 'ChimpanzePlayer'));
+// CHIMP_DATA: pasta de dados separada, usada só nos testes.
+app.setPath('userData', process.env.CHIMP_DATA || path.join(app.getPath('appData'), 'ChimpanzePlayer'));
 if (process.platform === 'win32') app.setAppUserModelId('com.joaovictor.chimpanzeplayer');
 
 // User-agent de Chrome comum para todo o app (quadros de sites externos incluídos).
@@ -27,6 +28,7 @@ const { userDir, ensureDir, IS_WIN } = require('./paths');
 const { DEFAULT_SETTINGS, deepMerge } = require('./settings');
 const { MetadataService } = require('./metadata');
 const { Library } = require('./library');
+const { ImdbRatings } = require('./imdb-ratings');
 const images = require('./images');
 const { PlayerSession } = require('./player');
 const { QbitClient, autoConfigure, findQbitExe, VIDEO_RE } = require('./qbit');
@@ -54,7 +56,12 @@ const progressStore = new JsonStore(userDir('progress.json'), {});
 const settings = () => settingsStore.get();
 const saveSettings = () => settingsStore.save();
 const metadata = new MetadataService(settings);
-const library = new Library(libraryStore, metadata, settings);
+// Antes de a versão nova refazer a identificação, guarda uma cópia da biblioteca como estava.
+try {
+  const bak = userDir('library-antes-da-1.6.json');
+  if (fs.existsSync(userDir('library.json')) && !fs.existsSync(bak)) fs.copyFileSync(userDir('library.json'), bak);
+} catch (e) { console.error('[biblioteca] cópia de segurança', e.message); }
+const library = new Library(libraryStore, metadata, settings, new ImdbRatings(userDir('imdb')));
 const qbit = new QbitClient(settings);
 const sources = new SourcesBrowser({ getSettings: settings, saveSettings });
 const rtx = new RtxEngine();
@@ -195,6 +202,7 @@ handle('settings:set', (patch) => {
   deepMerge(settings(), patch);
   if (patch && patch.video) settings().video = VP.sanitizeVideo(settings().video);
   saveSettings();
+  if (patch.metadata && patch.metadata.tmdbKey) library.scan();
   return settings();
 });
 
@@ -218,7 +226,11 @@ handle('library:pickFolder', async () => {
 });
 handle('library:removeFolder', (dir) => { library.removeFolder(dir); library.scan(); return library.folders(); });
 handle('library:scan', () => { library.scan(); return true; });
-handle('library:search', (query, kind) => metadata.searchCandidates(query, kind === 'movie' ? 'movie' : 'tv'));
+handle('library:search', (query, kind, id) => {
+  const it = id && library.data.items[id];
+  return metadata.searchCandidates(query, kind === 'movie' ? 'movie' : 'tv', it ? library._query(it) : null);
+});
+handle('metadata:testTmdb', (key) => metadata.testTmdb(key));
 handle('library:applyMatch', (id, choice) => library.applyMatch(id, choice));
 handle('library:setKind', (id, kind) => { library.setKind(id, kind); return true; });
 handle('library:refreshMeta', (id) => { library.refreshMeta(id); return true; });

@@ -129,7 +129,8 @@
     const fallback = () => card.prepend(h('div', { class: 'card-fallback' }, h('span', null, title)));
     card.append(App.lazyImg(a.poster, 'card-img', fallback));
     card.append(h('div', { class: 'card-shade' }));
-    const sub = [yearOf(item), KIND_LABEL[item.kind]].filter(Boolean).join(' · ');
+    const imdb = App.imdbOf(item);
+    const sub = [yearOf(item), KIND_LABEL[item.kind], imdb ? `IMDb ${imdb.rating.toFixed(1).replace('.', ',')}` : null].filter(Boolean).join(' · ');
     card.append(h('div', { class: 'card-info' }, h('div', { class: 't' }, title), h('div', { class: 's' }, sub)));
     if (opts.badge) card.append(h('div', { class: 'card-badge' }, opts.badge));
     if (opts.progress) card.append(h('div', { class: 'card-progress' }, h('i', { style: { width: `${Math.round(opts.progress * 100)}%` } })));

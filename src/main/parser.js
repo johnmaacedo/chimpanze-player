@@ -102,7 +102,7 @@ function parseMediaName(fileName, dirParts = []) {
   const base = stripExt(fileName);
   const result = {
     title: '', year: null, season: null, episode: null, episodeEnd: null,
-    type: 'movie', animeHint: false, special: false, absolute: false,
+    type: 'movie', animeHint: false, special: false, absolute: false, seasonYear: null,
   };
 
   // Dicas a partir das pastas.
@@ -193,6 +193,8 @@ function parseMediaName(fileName, dirParts = []) {
     }
     let title = work.slice(0, m.index);
     title = title.replace(/\b(?:S|Season\s*|Temporada\s*)\d{1,2}\s*$/i, '');
+    // "Nome (2022) - S01E01": o traço depois do ano não pode impedir de separá-lo do nome.
+    title = title.replace(/[\s\-–—_:]+$/, '');
     const yr = title.match(/\b(19\d{2}|20\d{2})\b\s*$/);
     if (yr && yr.index > 0) {
       if (!result.year) result.year = Number(yr[1]);
@@ -233,6 +235,13 @@ function parseMediaName(fileName, dirParts = []) {
     if (!result.year && folder.year) result.year = folder.year;
   }
   if (!result.title) result.title = tidyTitle(base) || base;
+  // Ano da temporada: "Origem S02 2023 WEB-DL" (no arquivo ou na pasta).
+  if (result.type === 'episode') {
+    for (const src of [base, ...dirs.slice().reverse()]) {
+      const m = String(src).replace(/[._]+/g, ' ').match(/\b(?:S|Season\s*|Temporada\s*)(\d{1,2})(?:\s*E\d{1,4})?\s*[[(]?\s*(19\d{2}|20\d{2})\b(?!\s*p)/i);
+      if (m && Number(m[1]) === result.season) { result.seasonYear = Number(m[2]); break; }
+    }
+  }
   result.folderTitle = folder ? folder.title : null;
   result.folderYear = folder ? folder.year : null;
   return result;

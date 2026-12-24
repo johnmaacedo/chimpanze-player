@@ -1,5 +1,5 @@
 'use strict';
-const META_VER = 2; // 2 = IMDb como provedor principal
+const META_VER = 3; // 3 = identificação por provas + nota oficial do IMDb
 // Biblioteca: varredura de pastas, agrupamento em filmes/séries/animes e identificação.
 const fs = require('fs');
 const path = require('path');
@@ -58,8 +58,9 @@ async function walk(root, onFile, state) {
 }
 
 class Library extends EventEmitter {
-  constructor(store, metadata, getSettings) {
+  constructor(store, metadata, getSettings, ratings = null) {
     super();
+    this.ratings = ratings;
     this.store = store; // JsonStore
     this.metadata = metadata;
     this.getSettings = getSettings;
@@ -89,7 +90,9 @@ class Library extends EventEmitter {
   }
 
   snapshot() {
-    return { folders: this.data.folders, items: Object.values(this.data.items), scanning: this.scanning, pending: this.queue.length + this.running, offline: this.offline };
+    return { folders: this.data.folders, items: Object.values(this.data.items), scanning: this.scanning, pending: this.queue.length + this.running, offline: this.offline,
+      issues: this.metadata.issues ? [...this.metadata.issues].map(([name, why]) => ({ name, why })) : [],
+      ratingsDate: this.ratings ? this.ratings.date() : null, ratingsError: this.ratings ? this.ratings.lastError : null };
   }
 
   emitUpdated(immediate = false) {
@@ -127,13 +130,14 @@ class Library extends EventEmitter {
     const prev = this.data.items;
     const next = {};
     const now = Date.now();
+    const parsed = files.map((f) => ({ f, p: parseMediaName(f.name, f.rel) }));
+    const splitByYear = sameNameDifferentShows(parsed);
 
-    for (const f of files) {
-      const p = parseMediaName(f.name, f.rel);
+    for (const { f, p } of parsed) {
       const isEpisode = p.type === 'episode';
       const type = isEpisode ? 'show' : 'movie';
       const normTitle = normalizeTitle(p.title) || normalizeTitle(f.name);
-      const key = type === 'movie' ? `movie:${normTitle}:${p.year || ''}` : `show:${normTitle}`;
+      const key = type === 'movie' ? `movie:${normTitle}:${p.year || ''}` : `show:${normTitle}${splitByYear.has(normTitle) && p.year ? ':' + p.year : ''}`;
       let item = next[key];
       if (!item) {
         const old = prev[hashId(key)];
@@ -148,6 +152,12 @@ class Library extends EventEmitter {
           updatedAt: old ? old.updatedAt : now,
           files: [],
           episodes: [],
+          seasonYears: {},
+          folderTitle: null,
+          candidates: old ? old.candidates || null : null,
+          evidence: old ? old.evidence || null : null,
+          metaSeasons: old ? old.metaSeasons : undefined,
+          metaKeyed: old ? !!old.metaKeyed : false,
           meta: old ? old.meta : null,
           episodeMeta: old ? old.episodeMeta || {} : {},
           metaStatus: old ? old.metaStatus : 'pending',
@@ -172,6 +182,8 @@ class Library extends EventEmitter {
           episodeEnd: p.episodeEnd,
           absolute: p.absolute,
         });
+        if (p.seasonYear) item.seasonYears[p.season == null ? 1 : p.season] = p.seasonYear;
+        if (p.folderTitle && !item.folderTitle) item.folderTitle = p.folderTitle;
       }
       const newest = f.mtime;
       if (!prev[item.id] || newest > (item.updatedAt || 0)) item.updatedAt = Math.max(item.updatedAt || 0, Math.min(newest, now));
@@ -226,15 +238,17 @@ class Library extends EventEmitter {
     this.emit('progress', { phase: 'scan', count: state.count, done: true });
 
     // Enfileira identificação do que falta.
+    const keyed = this.metadata.hasTmdb && this.metadata.hasTmdb();
     for (const item of Object.values(out)) {
-      const ovx = this.data.overrides[item.key];
-      const upgrade = (item.metaVer || 0) < META_VER && !(ovx && ovx.provider) &&
-        (item.metaStatus !== 'ok' || (item.meta && item.meta.provider !== 'imdb'));
-      const needs = upgrade || item.metaStatus === 'pending' || item.metaStatus === 'error' ||
+      const upgrade = (item.metaVer || 0) < META_VER && item.metaStatus !== 'manual';
+      // Chave do TMDB adicionada depois: troca os textos e imagens pelos em português, sem mudar a obra.
+      const better = keyed && !item.metaKeyed && (item.metaStatus === 'doubt' || item.metaStatus === 'notfound' || (item.metaStatus === 'ok' && item.meta && item.meta.provider !== 'tmdb'));
+      const needs = upgrade || better || item.metaStatus === 'pending' || item.metaStatus === 'error' ||
         (item.metaStatus === 'notfound' && now - (item.metaAt || 0) > 3 * 24 * 3600e3) ||
-        (item.type === 'show' && item.metaStatus === 'ok' && missingSeasons(item));
+        (item.type === 'show' && item.metaStatus === 'ok' && missingEpisodes(item, now));
       if (needs) this.enqueue(item.id);
     }
+    if (!this.queue.length && !this.running) this.refreshRatings();
     return out;
   }
 
@@ -250,62 +264,122 @@ class Library extends EventEmitter {
       this.running++;
       this._identify(id)
         .catch((e) => console.error('[library] identificação falhou', e))
-        .finally(() => { this.running--; this.emitUpdated(); this._pump(); });
+        .finally(() => {
+          this.running--; this.emitUpdated(); this._pump();
+          if (!this.queue.length && !this.running) this.refreshRatings();
+        });
     }
+  }
+
+  // O que o arquivo diz sobre si mesmo (usado como prova na identificação).
+  _query(item) {
+    const seasons = {};
+    if (item.type === 'show') {
+      for (const e of item.episodes) {
+        const s = seasons[e.season] || (seasons[e.season] = { max: 0, count: 0 });
+        s.count++;
+        s.max = Math.max(s.max, e.episodeEnd || e.episode || 0);
+      }
+      for (const [n, y] of Object.entries(item.seasonYears || {})) if (seasons[n]) seasons[n].year = y;
+    }
+    return {
+      title: item.title, folderTitle: item.folderTitle || null, year: item.year || null,
+      kind: item.type === 'movie' ? 'movie' : 'tv',
+      animeHint: item.animeHint || item.kind === 'anime',
+      seasons, absolute: item.type === 'show' && item.episodes.some((e) => e.absolute && e.episode > 30),
+    };
   }
 
   async _identify(id, forced) {
     const item = this.data.items[id];
     if (!item) return;
     const ov = forced || this.data.overrides[item.key];
-    const seasons = item.type === 'show' ? [...new Set(item.episodes.map((e) => e.season))].sort((a, b) => a - b) : [];
+    const q = this._query(item);
+    const seasons = Object.keys(q.seasons).map(Number).sort((a, b) => a - b);
+    const metaKind = item.type === 'movie' ? 'movie' : 'tv';
     let result = null;
     try {
-      if (ov && ov.provider && ov.id) {
-        result = await this.metadata.fetchById(ov.provider, ov.id, ov.metaKind || (item.type === 'movie' ? 'movie' : 'tv'), seasons);
-      } else {
-        result = await this.metadata.identify({
-          title: item.title, year: item.year,
-          kind: item.type === 'movie' ? 'movie' : 'tv',
-          animeHint: item.animeHint || item.kind === 'anime',
-          seasons,
-        });
-        // Segunda tentativa com o nome da pasta, se diferente.
-        if (!result && item.dir) {
-          const folderName = path.basename(item.dir);
-          const { cleanFolderName } = require('./parser');
-          const alt = cleanFolderName(folderName);
-          if (alt.title && normalizeTitle(alt.title) !== normalizeTitle(item.title)) {
-            result = await this.metadata.identify({ title: alt.title, year: alt.year || item.year, kind: item.type === 'movie' ? 'movie' : 'tv', animeHint: item.animeHint, seasons });
-          }
-        }
+      // Escolhido pela pessoa, ou já identificado pelo método novo: só atualiza as informações da mesma obra.
+      const known = ov && ov.provider && ov.id ? { provider: ov.provider, id: ov.id, kind: ov.metaKind || metaKind }
+        : item.metaVer >= META_VER && item.metaStatus === 'ok' && item.meta && item.meta.providerId && !forced
+          ? { provider: item.meta.provider, id: item.meta.providerId, kind: metaKind } : null;
+      if (known) {
+        const r = await this.metadata.fetchById(known.provider, known.id, known.kind, q);
+        if (r) result = { status: 'ok', ...r, evidence: ov && ov.provider ? ['Escolhido por você'] : item.evidence };
       }
+      if (!result) result = await this.metadata.identify(q);
       this.offline = false;
     } catch (e) {
       if (e && e.offline) this.offline = true;
       const cur = this.data.items[id];
-      if (cur) { cur.metaStatus = 'error'; cur.metaAt = Date.now(); }
+      // Falha de internet não apaga o que já estava certo.
+      if (cur) { cur.metaStatus = cur.metaVer >= META_VER && cur.meta ? 'ok' : 'error'; cur.metaAt = Date.now(); }
       this.store.save();
+      if (forced) throw e;
       return;
     }
     const cur = this.data.items[id];
     if (!cur) return;
-    if (result && result.meta) {
+    if (result.status === 'ok') {
+      if ((cur.metaVer || 0) < META_VER) this._dropStaleManual(cur, result.meta);
       const { episodesMeta, ...meta } = result.meta;
+      if (cur.meta && cur.meta.imdb && meta.ids && cur.meta.imdb.id === meta.ids.imdb) meta.imdb = cur.meta.imdb;
       cur.meta = meta;
-      cur.episodeMeta = result.episodes || episodesMeta || {};
+      cur.episodeMeta = result.episodes || {};
       cur.metaStatus = 'ok';
-      if (!(ov && ov.kind)) {
+      cur.evidence = result.evidence || null;
+      cur.candidates = null;
+      const ov2 = this.data.overrides[cur.key];
+      if (!(ov2 && ov2.kind)) {
         if (cur.type === 'movie') cur.kind = meta.isAnime ? 'anime' : 'movie';
         else cur.kind = meta.isAnime || meta.provider === 'anilist' ? 'anime' : 'series';
       }
       cur.metaSeasons = seasons;
     } else {
-      cur.metaStatus = 'notfound';
+      // Na dúvida, nada é aplicado: nem capa, nem sinopse, nem nota.
+      if (!(ov && ov.overview != null)) { cur.meta = null; cur.episodeMeta = {}; }
+      cur.candidates = result.candidates || null;
+      cur.evidence = null;
+      cur.metaStatus = result.status === 'doubt' ? 'doubt' : 'notfound';
     }
     cur.metaAt = Date.now();
     cur.metaVer = META_VER;
+    cur.metaKeyed = !!(this.metadata.hasTmdb && this.metadata.hasTmdb());
     this.store.save();
+  }
+
+  // Até a versão 1.5 o cadastro manual vinha preenchido com o ano da obra errada. Se a obra mudou e o ano
+  // gravado é o da antiga, o cadastro era só um remendo: sai para não esconder o nome certo.
+  _dropStaleManual(item, meta) {
+    const ov = this.data.overrides[item.key];
+    const old = item.meta;
+    if (!ov || ov.provider || !old || !ov.year || ov.year !== old.year || old.year === meta.year) return;
+    for (const k of ['title', 'year', 'overview', 'confirmed']) delete ov[k];
+    delete item.customTitle; delete item.customYear; delete item.confirmed;
+  }
+
+  // Nota do IMDb, sempre pelo código do título. Renova uma vez por dia.
+  async refreshRatings() {
+    if (!this.ratings || this._rating) return;
+    this._rating = true;
+    try {
+      const items = Object.values(this.data.items);
+      const idOf = (i) => (i.meta && i.meta.ids && i.meta.ids.imdb) || null;
+      const map = await this.ratings.lookup(items.map(idOf).filter(Boolean));
+      const date = this.ratings.date();
+      let changed = false;
+      for (const it of Object.values(this.data.items)) {
+        const tt = idOf(it);
+        if (!it.meta) continue;
+        const r = tt ? map.get(tt) : null;
+        const next = tt ? { id: tt, ...(r || (it.meta.imdb && it.meta.imdb.id === tt ? it.meta.imdb : {})), ...(r ? { date } : {}) } : null;
+        if (JSON.stringify(next) !== JSON.stringify(it.meta.imdb || null)) { it.meta.imdb = next; changed = true; }
+      }
+      for (const it of Object.values(this.data.items)) {
+        if (it.meta && it.meta.needsTranslation && this.metadata.retryTranslation && await this.metadata.retryTranslation(it.meta)) changed = true;
+      }
+      if (changed) { this.store.save(); this.emitUpdated(true); }
+    } catch (e) { console.error('[imdb] notas', e.message); } finally { this._rating = false; }
   }
 
   // Corrigir identificação manualmente.
@@ -313,6 +387,10 @@ class Library extends EventEmitter {
     const item = this.data.items[id];
     if (!item) throw new Error('Item não encontrado');
     const ov = { provider: choice.provider, id: choice.id, metaKind: choice.kind };
+    // Uma escolha nova substitui nome/ano digitados antes (senão continuariam escondendo os certos).
+    const prevOv = this.data.overrides[item.key];
+    if (prevOv) for (const k of ['title', 'year', 'overview']) delete prevOv[k];
+    delete item.customTitle; delete item.customYear;
     if (choice.kindOverride) ov.kind = choice.kindOverride;
     this.data.overrides[item.key] = { ...(this.data.overrides[item.key] || {}), ...ov };
     if (choice.kindOverride) item.kind = choice.kindOverride;
@@ -422,7 +500,7 @@ class Library extends EventEmitter {
   refreshMeta(id) {
     const item = this.data.items[id];
     if (!item) return;
-    item.metaStatus = 'pending';
+    if (item.metaStatus !== 'ok') item.metaStatus = 'pending';
     this.enqueue(id, true);
   }
 
@@ -446,11 +524,30 @@ class Library extends EventEmitter {
   }
 }
 
-function missingSeasons(item) {
-  if (!item.meta || item.meta.provider === 'itunes') return false;
-  if (item.meta.provider !== 'tmdb' && item.meta.provider !== 'imdb') return false;
-  const have = new Set(item.metaSeasons || []);
-  return item.episodes.some((e) => !have.has(e.season));
+// Episódio novo que ainda não tinha informação: tenta de novo, no máximo a cada 12 horas.
+function missingEpisodes(item, now) {
+  if (!item.meta || item.meta.provider === 'anilist' || now - (item.metaAt || 0) < 12 * 3600e3) return false;
+  return item.episodes.some((e) => e.season > 0 && !(item.episodeMeta || {})[`${e.season}x${e.episode}`]);
+}
+
+// Séries diferentes com o mesmo nome (Brothers 2009 e Brothers 2026): separa por ano só quando as duas
+// têm a mesma temporada. "Pantheon" T2 e "Pantheon (2022)" T1 são a mesma série.
+function sameNameDifferentShows(parsed) {
+  const byName = new Map();
+  for (const { f, p } of parsed) {
+    if (p.type !== 'episode' || !p.year) continue;
+    const n = normalizeTitle(p.title) || normalizeTitle(f.name);
+    if (!byName.has(n)) byName.set(n, new Map());
+    const years = byName.get(n);
+    if (!years.has(p.year)) years.set(p.year, new Set());
+    years.get(p.year).add(p.season);
+  }
+  const out = new Set();
+  for (const [n, years] of byName) {
+    const sets = [...years.values()];
+    if (sets.some((a, i) => sets.slice(i + 1).some((b) => [...a].some((s) => b.has(s))))) out.add(n);
+  }
+  return out;
 }
 
 function commonDir(dirs) {

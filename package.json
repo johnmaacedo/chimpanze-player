@@ -1,7 +1,7 @@
 {
   "name": "chimpanze-player",
   "productName": "Chimpanzé Player",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Player de mídia local com interface estilo streaming, GPU, IA e torrent integrado.",
   "main": "src/main/main.js",
   "author": "João Victor de Macedo",
@@ -9,7 +9,7 @@
   "private": true,
   "scripts": {
     "start": "electron .",
-    "test": "node test/run-tests.js",
+    "test": "node --test test/*.test.js",
     "dist": "electron-builder --win --x64"
   },
   "devDependencies": {

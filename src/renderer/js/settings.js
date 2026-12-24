@@ -147,15 +147,41 @@
 
     metadata() {
       const m = App.state.settings.metadata;
-      return [h('div', { class: 'panel' }, h('h3', null, 'Fontes de capas e informações'),
-        h('p', { class: 'sub' }, 'Sem configurar nada, uso AniList (animes), TVmaze (séries) e Apple TV/iTunes (filmes). Com uma chave gratuita do TMDB você ganha sinopses em português, fundos em alta resolução, logos dos títulos e fotos de cada episódio — o mesmo visual dos serviços de streaming.'),
-        field('Chave da API do TMDB (opcional)', textInput(m.tmdbKey, (v) => save({ metadata: { tmdbKey: v } }, 'Chave salva. Use “Buscar informações que faltam” ou “Atualizar informações” para aplicar.'), { placeholder: 'Cole aqui a chave (v3) ou o token de leitura (v4)' }),
-          h('span', null, 'Crie uma conta grátis em ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); window.chimp.shell.open('https://www.themoviedb.org/settings/api'); } }, 'themoviedb.org/settings/api'), '.')),
-        field('Idioma das informações (TMDB)', select([['pt-BR', 'Português (Brasil)'], ['pt-PT', 'Português (Portugal)'], ['en-US', 'Inglês'], ['es-ES', 'Espanhol']], m.language, (v) => save({ metadata: { language: v } }, 'Idioma salvo.'))),
-        h('button', { class: 'btn btn-sm btn-outline', onclick: async () => {
-          for (const it of App.allItems()) await window.chimp.library.refreshMeta(it.id);
-          App.toast('Atualizando as informações de toda a biblioteca…');
-        } }, icon('refresh'), 'Atualizar informações de toda a biblioteca'))];
+      const lib = App.state.library;
+      const key = h('input', { class: 'input', type: 'password', value: m.tmdbKey || '', placeholder: 'Cole aqui a chave (v3) ou o token de leitura (v4)', spellcheck: 'false' });
+      const st = h('span', { class: `status-pill ${m.tmdbKey ? 'ok' : ''}` }, m.tmdbKey ? 'Chave configurada' : 'Sem chave');
+      const apply = async () => {
+        const v = key.value.trim();
+        if (!v) { await save({ metadata: { tmdbKey: '' } }, 'Chave removida.'); st.className = 'status-pill'; st.textContent = 'Sem chave'; return; }
+        st.className = 'status-pill'; st.textContent = 'Testando…';
+        try {
+          if (!(await window.chimp.library.testTmdb(v))) { st.className = 'status-pill err'; st.textContent = 'Chave recusada pelo TMDB'; return; }
+          await save({ metadata: { tmdbKey: v } }, 'Chave aceita! Atualizando a biblioteca com capas e textos em português…');
+          st.className = 'status-pill ok'; st.textContent = 'Chave configurada';
+        } catch (e) { st.className = 'status-pill err'; st.textContent = 'Não consegui testar: ' + e.message; }
+      };
+      const issues = lib.issues || [];
+      return [
+        h('div', { class: 'panel' }, h('div', { class: 'panel-h' }, h('h3', null, 'Capas e textos em português (TMDB)'), st),
+          h('p', { class: 'sub' }, 'Com a chave gratuita do TMDB os títulos ganham nome, sinopse e episódios em português, fundos em alta resolução e capas de filmes. Sem ela, uso TVmaze, AniList e Wikipédia, e boa parte dos textos vem em inglês.'),
+          h('ol', { class: 'steps' },
+            h('li', null, 'Crie uma conta grátis em ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); window.chimp.shell.open('https://www.themoviedb.org/signup'); } }, 'themoviedb.org'), ' e confirme o e-mail.'),
+            h('li', null, 'Abra ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); window.chimp.shell.open('https://www.themoviedb.org/settings/api'); } }, 'Configurações › API'), ' e peça uma chave do tipo Developer, para uso pessoal.'),
+            h('li', null, 'Copie a “Chave da API” e cole aqui embaixo.')),
+          h('div', { class: 'input-row' }, key, h('button', { class: 'btn btn-sm btn-accent', onclick: apply }, 'Testar e salvar')),
+          h('div', { style: { height: '16px' } }),
+          field('Idioma das informações', select([['pt-BR', 'Português (Brasil)'], ['pt-PT', 'Português (Portugal)'], ['en-US', 'Inglês'], ['es-ES', 'Espanhol']], m.language, (v) => save({ metadata: { language: v } }, 'Idioma salvo.')))),
+        h('div', { class: 'panel' }, h('h3', null, 'Notas do IMDb'),
+          h('p', { class: 'sub' }, lib.ratingsDate ? `Direto do arquivo oficial do IMDb, publicado em ${new Date(lib.ratingsDate).toLocaleDateString('pt-BR')} e renovado todo dia. A nota é lida pelo código do título, nunca pelo nome.` : 'As notas vêm do arquivo oficial do IMDb, baixado uma vez por dia (cerca de 9 MB).'),
+          lib.ratingsError ? h('div', { class: 'status-note' }, icon('info'), 'Última atualização falhou: ' + lib.ratingsError) : null),
+        issues.length ? h('div', { class: 'panel' }, h('h3', null, 'Fontes com problema agora'), h('p', { class: 'sub' }, 'Os títulos afetados são tentados de novo automaticamente.'),
+          h('div', { class: 'kv' }, issues.flatMap((i) => [h('div', { class: 'k' }, i.name), h('div', null, i.why)]))) : null,
+        h('div', { class: 'panel' }, h('h3', null, 'Atualizar tudo'),
+          h('p', { class: 'sub' }, 'Busca de novo as informações dos títulos. As suas escolhas manuais são mantidas.'),
+          h('button', { class: 'btn btn-sm btn-outline', onclick: async () => {
+            for (const it of App.allItems()) await window.chimp.library.refreshMeta(it.id);
+            App.toast('Atualizando as informações de toda a biblioteca…');
+          } }, icon('refresh'), 'Atualizar informações de toda a biblioteca'))].filter(Boolean);
     },
 
     player() {
@@ -280,7 +306,8 @@
       h('div', { class: 'panel' }, h('h3', null, 'Componentes de código aberto'),
         h('div', { class: 'licenses' },
           'mpv (GPL/LGPL) · libplacebo · FFmpeg · VapourSynth (LGPL) · RIFE ncnn Vulkan (MIT) · Anime4K (MIT) · AMD FidelityFX CAS (MIT) · Python (PSF) · Electron (MIT) · Ghostery Adblocker (MPL-2.0). ',
-          'Metadados: TMDB, AniList, TVmaze e Apple iTunes Search. Este produto usa a API do TMDB, mas não é endossado nem certificado pelo TMDB.')),
+          'Metadados: TMDB, AniList, TVmaze, Wikipédia (CC BY-SA) e Wikidata. Este produto usa a API do TMDB, mas não é endossado nem certificado pelo TMDB. ',
+          'Notas: Information courtesy of IMDb (https://www.imdb.com). Used with permission.')),
       h('div', { class: 'panel' }, h('h3', null, 'Uso responsável'),
         h('p', { class: 'sub', style: { margin: 0 } }, 'O BitTorrent é apenas um protocolo. Baixar conteúdo protegido por direitos autorais sem autorização pode ser ilegal no seu país; o uso é de responsabilidade do usuário.'))];
     },

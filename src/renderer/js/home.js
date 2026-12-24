@@ -58,7 +58,8 @@
       } else if (m.runtime) meta.push(App.fmtDuration(m.runtime));
       const metaLine = h('div', { class: 'meta-line' });
       meta.filter(Boolean).forEach((t, k) => { if (k) metaLine.append(h('span', { class: 'dot' })); metaLine.append(h('span', null, t)); });
-      if (m.rating) { metaLine.append(h('span', { class: 'dot' }), h('span', { class: 'rating' }, `★ ${String(m.rating).replace('.', ',')}`)); }
+      const badge = App.imdbBadge(item);
+      if (badge) metaLine.append(h('span', { class: 'dot' }), badge);
       const titleEl = h('h1', { class: 'hero-title' }, title);
       const logoUrl = a.logo;
       let titleNode = titleEl;
@@ -111,6 +112,8 @@
     const hero = heroEl(heroCandidates());
     const rows = h('div', { class: 'rows', style: hero ? null : { paddingTop: 'calc(var(--top) + 30px)' } });
     const add = (x) => { if (x) rows.append(x); };
+    const doubt = items.filter((i) => i.metaStatus === 'doubt');
+    if (doubt.length) add(App.row('Preciso da sua confirmação', doubt.map((i) => App.posterCard(i, { badge: 'Qual é?' }))));
     const cont = App.continueEntries();
     add(App.row('Continuar assistindo', cont.map((e) => App.wideCard(e))));
     const recent = [...items].sort((a, b) => b.addedAt - a.addedAt).slice(0, 24);
@@ -145,13 +148,13 @@
       let list = all.filter((i) => !st.genre || ((i.meta && i.meta.genres) || []).includes(st.genre));
       if (st.sort === 'az') list.sort((a, b) => App.titleOf(a).localeCompare(App.titleOf(b), 'pt'));
       else if (st.sort === 'year') list.sort((a, b) => (App.yearOf(b) || 0) - (App.yearOf(a) || 0));
-      else if (st.sort === 'rating') list.sort((a, b) => ((b.meta && b.meta.rating) || 0) - ((a.meta && a.meta.rating) || 0));
+      else if (st.sort === 'rating') list.sort((a, b) => ((App.imdbOf(b) || {}).rating || 0) - ((App.imdbOf(a) || {}).rating || 0));
       else list.sort((a, b) => b.addedAt - a.addedAt);
       grid.replaceChildren(...list.map((i) => h('div', { class: 'grid-item' }, App.posterCard(i, App.cardState(i)), h('div', { class: 'card-title-below' }, App.titleOf(i)))));
       if (!list.length) grid.replaceChildren(h('div', { class: 'empty', style: { gridColumn: '1 / -1' } }, h('h2', null, 'Nada por aqui ainda'), h('p', null, kind === 'movie' ? 'Nenhum filme encontrado nas pastas da biblioteca.' : 'Nenhum título desta categoria nas pastas da biblioteca.')));
     }
     const sortSel = h('select', { class: 'select', onchange: (e) => { st.sort = e.target.value; draw(); } },
-      [['recent', 'Adicionados recentemente'], ['az', 'Ordem alfabética'], ['year', 'Ano de lançamento'], ['rating', 'Mais bem avaliados']].map(([v, l]) => { const o = h('option', { value: v }, l); if (v === st.sort) o.selected = true; return o; }));
+      [['recent', 'Adicionados recentemente'], ['az', 'Ordem alfabética'], ['year', 'Ano de lançamento'], ['rating', 'Maior nota no IMDb']].map(([v, l]) => { const o = h('option', { value: v }, l); if (v === st.sort) o.selected = true; return o; }));
     const genreSel = h('select', { class: 'select', onchange: (e) => { st.genre = e.target.value; draw(); } },
       h('option', { value: '' }, 'Todos os gêneros'), genres.map((g) => { const o = h('option', { value: g }, g); if (g === st.genre) o.selected = true; return o; }));
     page.append(h('div', { class: 'page-head' }, h('h1', { class: 'page-title' }, titles[kind]), h('span', { class: 'chip' }, `${all.length} título${all.length === 1 ? '' : 's'}`), h('div', { class: 'spacer' }), genres.length ? genreSel : null, sortSel), grid);

@@ -1,7 +1,8 @@
 'use strict';
 // Busca de metadados (capas, fundos, sinopses, episódios).
-// Provedores: IMDb (principal, pt-BR), TMDB (opcional, com chave), AniList (anime), TVmaze (séries) e iTunes (filmes).
-const { normalizeTitle } = require('./parser');
+// Fontes: TMDB (com a chave gratuita do usuário), TVmaze (séries), AniList (animes) e Wikipédia/Wikidata (filmes).
+// O IMDb bloqueou a consulta direta (HTTP 403); dele usamos só o arquivo oficial de notas (imdb-ratings.js).
+const { decide, evaluate, strictTitle, folderIsRelated } = require('./match');
 
 const UA = 'ChimpanzePlayer/1.0 (+local media player)';
 
@@ -12,7 +13,9 @@ const HOST_GAP = {
   'graphql.anilist.co': 900,
   'itunes.apple.com': 400,
   'api.themoviedb.org': 60,
-  'caching.graphql.imdb.com': 120,
+  'pt.wikipedia.org': 1000,
+  'en.wikipedia.org': 1000,
+  'www.wikidata.org': 1000,
   'translate.googleapis.com': 300,
 };
 
@@ -42,14 +45,14 @@ async function httpJson(url, opts = {}, attempt = 0) {
     if (attempt < 2) { await sleep(800 * (attempt + 1)); return httpJson(url, opts, attempt + 1); }
     throw err;
   }
-  if (res.status === 429 && attempt < 4) {
+  if (res.status === 429 && attempt < 4 && host !== 'translate.googleapis.com') {
     const ra = Number(res.headers.get('retry-after')) || 2 + attempt * 2;
     await sleep(Math.min(ra, 30) * 1000);
     return httpJson(url, opts, attempt + 1);
   }
   if (res.status >= 500 && attempt < 2) { await sleep(1000); return httpJson(url, opts, attempt + 1); }
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`HTTP ${res.status} em ${host}`);
+  if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status} em ${host}`), { status: res.status, host });
   return res.json();
 }
 
@@ -64,33 +67,18 @@ function stripHtml(s) {
     .trim();
 }
 
-// Similaridade simples entre títulos (0..1) usando bigramas.
-function similarity(a, b) {
-  a = normalizeTitle(a); b = normalizeTitle(b);
-  if (!a || !b) return 0;
-  if (a === b) return 1;
-  const grams = (s) => { const g = new Map(); const t = ` ${s} `; for (let i = 0; i < t.length - 1; i++) { const k = t.slice(i, i + 2); g.set(k, (g.get(k) || 0) + 1); } return g; };
-  const ga = grams(a), gb = grams(b);
-  let inter = 0, total = 0;
-  for (const [k, v] of ga) { inter += Math.min(v, gb.get(k) || 0); total += v; }
-  for (const v of gb.values()) total += v;
-  let score = (2 * inter) / total;
-  if (a.startsWith(b) || b.startsWith(a)) score = Math.max(score, 0.85);
-  return score;
-}
+// Gêneros das fontes em inglês.
+const GENRES = {
+  action: 'Ação', adventure: 'Aventura', animation: 'Animação', anime: 'Anime', biography: 'Biografia', children: 'Infantil', comedy: 'Comédia', crime: 'Crime',
+  documentary: 'Documentário', drama: 'Drama', ecchi: 'Ecchi', espionage: 'Espionagem', family: 'Família', fantasy: 'Fantasia', food: 'Culinária', history: 'História',
+  horror: 'Terror', legal: 'Jurídico', 'mahou shoujo': 'Garota mágica', mecha: 'Mecha', medical: 'Médico', music: 'Música', mystery: 'Mistério', nature: 'Natureza',
+  psychological: 'Psicológico', romance: 'Romance', 'science-fiction': 'Ficção científica', 'sci-fi': 'Ficção científica', 'slice of life': 'Cotidiano',
+  sports: 'Esportes', supernatural: 'Sobrenatural', thriller: 'Suspense', travel: 'Viagem', war: 'Guerra', western: 'Faroeste',
+  'action & adventure': 'Ação e aventura', 'sci-fi & fantasy': 'Ficção científica e fantasia', 'war & politics': 'Guerra e política', kids: 'Infantil', soap: 'Novela', talk: 'Entrevista',
+};
+const genrePt = (g) => GENRES[String(g).toLowerCase()] || g;
 
-function pickBest(candidates, title, year, getTitles, getYear) {
-  let best = null, bestScore = 0;
-  for (const c of candidates) {
-    const titles = getTitles(c).filter(Boolean);
-    let s = Math.max(0, ...titles.map((t) => similarity(t, title)));
-    const cy = getYear(c);
-    // Ano muito diferente quase sempre é outro título (ex.: Supergirl 2026 x anime de 2021).
-    if (year && cy) s += cy === year ? 0.25 : (Math.abs(cy - year) <= 1 ? 0.1 : (Math.abs(cy - year) <= 3 ? -0.2 : -0.6));
-    if (s > bestScore) { bestScore = s; best = c; }
-  }
-  return bestScore >= 0.55 ? best : null;
-}
+const yearOf = (d) => Number(String(d || '').slice(0, 4)) || null;
 
 // ---------- TMDB ----------
 function tmdbFetch(key, pathAndQuery, lang) {
@@ -140,7 +128,7 @@ async function tmdbSearch(key, lang, kind, title, year) {
 
 async function tmdbDetails(key, lang, cand) {
   const isMovie = cand.kind === 'movie';
-  const d = await tmdbFetch(key, `/${isMovie ? 'movie' : 'tv'}/${cand.id}?append_to_response=images&include_image_language=pt,en,null`, lang);
+  const d = await tmdbFetch(key, `/${isMovie ? 'movie' : 'tv'}/${cand.id}?append_to_response=images,external_ids&include_image_language=pt,en,null`, lang);
   if (!d) return null;
   const genres = (d.genres || []).map((g) => g.name);
   const isAnime = (d.genres || []).some((g) => g.id === 16) && ((d.original_language === 'ja') || (d.origin_country || []).includes('JP'));
@@ -152,19 +140,41 @@ async function tmdbDetails(key, lang, cand) {
   return {
     provider: 'tmdb',
     providerId: String(d.id),
+    ids: { tmdb: d.id, imdb: d.imdb_id || (d.external_ids && d.external_ids.imdb_id) || null },
     title: isMovie ? d.title : d.name,
     originalTitle: isMovie ? d.original_title : d.original_name,
     year: Number(String(isMovie ? d.release_date : d.first_air_date || '').slice(0, 4)) || null,
     overview: overview || '',
-    poster: d.poster_path ? TMDB_IMG + 'w500' + d.poster_path : null,
-    backdrop: d.backdrop_path ? TMDB_IMG + 'w1280' + d.backdrop_path : null,
+    poster: d.poster_path ? TMDB_IMG + 'w780' + d.poster_path : null,
+    backdrop: d.backdrop_path ? TMDB_IMG + 'original' + d.backdrop_path : null,
     logo: tmdbPickLogo(d.images),
-    genres,
-    rating: d.vote_average ? Math.round(d.vote_average * 10) / 10 : null,
+    genres: genres.map(genrePt),
     runtime: isMovie ? d.runtime : ((d.episode_run_time || [])[0] || null),
     isAnime,
     seasonsInfo: isMovie ? null : (d.seasons || []).map((s) => ({ season: s.season_number, name: s.name, episodes: s.episode_count, poster: s.poster_path ? TMDB_IMG + 'w342' + s.poster_path : null })),
   };
+}
+
+// Provas do TMDB: nomes por país e temporadas com ano e número de episódios.
+async function tmdbEvidence(key, lang, c) {
+  const isMovie = c.kind === 'movie';
+  const d = await tmdbFetch(key, `/${isMovie ? 'movie' : 'tv'}/${c.id}?append_to_response=alternative_titles,external_ids`, lang);
+  if (!d) return c;
+  const alt = (d.alternative_titles && (d.alternative_titles.results || d.alternative_titles.titles)) || [];
+  return {
+    ...c,
+    imdbId: d.imdb_id || (d.external_ids && d.external_ids.imdb_id) || null,
+    akas: [{ name: isMovie ? d.title : d.name, country: 'BR' }, ...alt.map((a) => ({ name: a.title, country: a.iso_3166_1 }))],
+    seasons: isMovie ? null : (d.seasons || []).map((s) => ({ n: s.season_number, episodes: s.episode_count || null, year: yearOf(s.air_date) })),
+  };
+}
+
+async function tmdbByImdb(key, lang, tt) {
+  const d = await tmdbFetch(key, `/find/${tt}?external_source=imdb_id`, lang);
+  if (!d) return null;
+  if (d.tv_results && d.tv_results[0]) return { id: d.tv_results[0].id, kind: 'tv' };
+  if (d.movie_results && d.movie_results[0]) return { id: d.movie_results[0].id, kind: 'movie' };
+  return null;
 }
 
 async function tmdbEpisodes(key, lang, providerId, seasons) {
@@ -215,7 +225,10 @@ function anilistToCandidate(m) {
     provider: 'anilist', id: m.id, kind: m.format === 'MOVIE' ? 'movie' : 'tv',
     title: m.title.english || m.title.romaji || m.title.userPreferred,
     originalTitle: m.title.native || m.title.romaji,
-    altTitles: [m.title.romaji, m.title.english, m.title.userPreferred, ...(m.synonyms || [])],
+    akas: [m.title.romaji, m.title.english, m.title.userPreferred, ...(m.synonyms || [])].filter(Boolean).map((name) => ({ name, country: null })),
+    // Cada temporada é uma página própria no AniList, então só vale para arquivos da temporada 1.
+    seasons: m.format === 'MOVIE' ? null : [{ n: 1, episodes: m.episodes || null, year: m.seasonYear || (m.startDate && m.startDate.year) || null }],
+    isAnime: true,
     year: m.seasonYear || (m.startDate && m.startDate.year) || null,
     poster: m.coverImage && (m.coverImage.extraLarge || m.coverImage.large),
     overview: stripHtml(m.description),
@@ -239,6 +252,7 @@ function anilistDetails(cand) {
   return {
     provider: 'anilist',
     providerId: String(m.id),
+    ids: { anilist: m.id },
     title: m.title.english || m.title.romaji,
     originalTitle: m.title.native || m.title.romaji,
     year: cand.year,
@@ -246,8 +260,7 @@ function anilistDetails(cand) {
     poster: m.coverImage && (m.coverImage.extraLarge || m.coverImage.large),
     backdrop: m.bannerImage || null,
     logo: null,
-    genres: m.genres || [],
-    rating: m.averageScore ? Math.round(m.averageScore) / 10 : null,
+    genres: (m.genres || []).map(genrePt),
     runtime: m.duration || null,
     isAnime: true,
     color: m.coverImage && m.coverImage.color,
@@ -269,8 +282,28 @@ async function tvmazeSearch(title) {
   }));
 }
 
+// Provas do TVmaze: nomes por país, temporadas e código do IMDb.
+async function tvmazeEvidence(c) {
+  const s = await httpJson(`https://api.tvmaze.com/shows/${c.id}?embed[]=akas&embed[]=seasons`);
+  if (!s) return c;
+  const emb = s._embedded || {};
+  return {
+    ...c, raw: s,
+    imdbId: (s.externals && s.externals.imdb) || null,
+    akas: (emb.akas || []).map((a) => ({ name: a.name, country: a.country ? a.country.code : null })),
+    seasons: (emb.seasons || []).map((x) => ({ n: x.number, episodes: x.episodeOrder || null, year: yearOf(x.premiereDate) })),
+    isAnime: (s.genres || []).includes('Anime'),
+  };
+}
+
+async function tvmazeByImdb(tt) {
+  const s = await httpJson(`https://api.tvmaze.com/lookup/shows?imdb=${tt}`);
+  return s ? { provider: 'tvmaze', id: s.id, kind: 'tv', title: s.name, year: yearOf(s.premiered), poster: s.image ? (s.image.original || s.image.medium) : null, overview: stripHtml(s.summary), raw: s } : null;
+}
+
 async function tvmazeDetails(cand) {
   const s = cand.raw;
+  const br = (cand.akas || []).find((a) => a.country === 'BR');
   let backdrop = null, logo = null;
   try {
     const imgs = await httpJson(`https://api.tvmaze.com/shows/${s.id}/images`);
@@ -304,214 +337,124 @@ async function tvmazeDetails(cand) {
   return {
     provider: 'tvmaze',
     providerId: String(s.id),
-    title: s.name,
+    ids: { tvmaze: s.id, imdb: (s.externals && s.externals.imdb) || null },
+    title: br ? br.name : s.name,
     originalTitle: s.name,
     year: cand.year,
     overview: stripHtml(s.summary),
     poster: s.image ? (s.image.original || s.image.medium) : null,
     backdrop,
     logo,
-    genres,
-    rating: s.rating && s.rating.average ? s.rating.average : null,
+    genres: genres.map(genrePt),
     runtime: s.runtime || s.averageRuntime || null,
     isAnime,
     episodesMeta: eps,
   };
 }
 
-// ---------- iTunes (filmes) ----------
-function itunesArt(url, w, h) {
-  if (!url) return null;
-  return url.replace(/\/\d+x\d+(bb)?(-\d+)?\.(jpg|png|webp)$/i, `/${w}x${h}bb.jpg`);
-}
+// ---------- Wikipédia + Wikidata (filmes: nome no Brasil, ano, código do IMDb e resumo) ----------
+const WD_FILM = new Set(['Q11424', 'Q24862', 'Q24869', 'Q202866', 'Q506240', 'Q20650540', 'Q229390', 'Q93204', 'Q29168811', 'Q18011172', 'Q52207399', 'Q17013749']);
+const wdVals = (e, p) => ((e.claims && e.claims[p]) || []).map((c) => c.mainsnak && c.mainsnak.datavalue && c.mainsnak.datavalue.value).filter(Boolean);
 
-async function itunesSearch(title) {
-  const run = async (country, lang) => {
-    const d = await httpJson(`https://itunes.apple.com/search?term=${encodeURIComponent(title)}&media=movie&entity=movie&limit=15&country=${country}${lang ? '&lang=' + lang : ''}`);
-    return (d && d.results) || [];
-  };
-  let results = await run('BR', 'pt_br');
-  if (!results.length) results = await run('US', '');
-  return results.map((r) => ({
-    provider: 'itunes', id: r.trackId, kind: 'movie',
-    title: r.trackName,
-    year: Number(String(r.releaseDate || '').slice(0, 4)) || null,
-    poster: itunesArt(r.artworkUrl100, 600, 900),
-    overview: r.longDescription || r.shortDescription || '',
-    raw: r,
-  }));
-}
-
-function itunesDetails(cand) {
-  const r = cand.raw;
+function wikidataCandidate(e, page, lang) {
+  const tt = wdVals(e, 'P345').find((v) => /^tt\d+$/.test(v));
+  const types = wdVals(e, 'P31').map((v) => v.id);
+  if (!tt || !types.some((t) => WD_FILM.has(t))) return null;
+  const years = [...new Set(wdVals(e, 'P577').map((v) => Number(String(v.time).slice(1, 5))).filter(Boolean))].sort();
+  const lab = (l) => e.labels && e.labels[l] && e.labels[l].value;
+  const akas = [];
+  if (lab('pt-br')) akas.push({ name: lab('pt-br'), country: 'BR' });
+  if (lab('pt')) akas.push({ name: lab('pt'), country: 'PT' });
+  for (const l of ['pt-br', 'pt', 'en']) for (const a of (e.aliases && e.aliases[l]) || []) akas.push({ name: a.value, country: l === 'pt-br' ? 'BR' : null });
+  if (page) akas.push({ name: page.title.replace(/\s*\([^)]*\)$/, ''), country: lang === 'pt' ? 'BR' : null });
   return {
-    provider: 'itunes',
-    providerId: String(r.trackId),
-    title: r.trackName,
-    originalTitle: r.trackName,
-    year: cand.year,
-    overview: r.longDescription || r.shortDescription || '',
-    poster: itunesArt(r.artworkUrl100, 600, 900),
-    backdrop: null,
-    logo: null,
-    genres: r.primaryGenreName ? [r.primaryGenreName] : [],
-    rating: null,
-    runtime: r.trackTimeMillis ? Math.round(r.trackTimeMillis / 60000) : null,
-    isAnime: false,
-    contentRating: r.contentAdvisoryRating || null,
+    provider: 'wikidata', id: e.id, kind: 'movie', imdbId: tt,
+    title: lab('pt-br') || lab('pt') || (page && page.title.replace(/\s*\([^)]*\)$/, '')) || lab('en'), originalTitle: lab('en') || null,
+    akas, year: years[0] || null, years,
+    poster: page && page.original ? page.original.source : null,
+    overview: page ? (page.extract || '') : '', overviewLang: lang, isAnime: types.some((t) => t === 'Q20650540'),
   };
 }
 
+const WD_ENT = 'https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&props=claims|labels|aliases|sitelinks&sitefilter=ptwiki|enwiki&languages=pt-br|pt|en&ids=';
 
-// ---------- IMDb (principal: título e sinopse em pt-BR, capa e fundo) ----------
-const IMDB_GQL = 'https://caching.graphql.imdb.com/';
-const IMDB_HEADERS = {
-  'Content-Type': 'application/json',
-  'x-imdb-user-country': 'BR',
-  'x-imdb-user-language': 'pt-BR',
-  'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
-};
-
-async function imdbQuery(query, variables) {
-  const d = await httpJson(IMDB_GQL, { method: 'POST', headers: IMDB_HEADERS, body: JSON.stringify({ query, variables }) });
-  if (d && d.errors && !d.data) throw new Error('IMDb: ' + (d.errors[0] && d.errors[0].message));
-  return d && d.data;
+async function wikiSearch(lang, title, year) {
+  const q = encodeURIComponent(`${title} ${lang === 'en' ? 'film' : 'filme'} ${year || ''}`.trim());
+  const d = await httpJson(`https://${lang}.wikipedia.org/w/api.php?action=query&format=json&generator=search&gsrlimit=6&gsrsearch=${q}&prop=pageprops|extracts|pageimages&ppprop=wikibase_item&exintro=1&explaintext=1&exlimit=6&piprop=original&pilicense=any`);
+  const pages = Object.values((d && d.query && d.query.pages) || {}).filter((p) => p.pageprops && p.pageprops.wikibase_item);
+  if (!pages.length) return [];
+  const w = await httpJson(WD_ENT + pages.map((p) => p.pageprops.wikibase_item).join('|'));
+  return pages.map((p) => { const e = w && w.entities && w.entities[p.pageprops.wikibase_item]; return e ? wikidataCandidate(e, p, lang) : null; }).filter(Boolean);
 }
 
-// Redimensiona imagens do IMDb (CDN da Amazon) pela URL.
-function imdbImg(url, width) {
-  if (!url) return null;
-  return url.replace(/\._V1_.*?\.(jpg|png|webp)$/i, `._V1_QL85_UX${width}_.$1`);
+async function wikidataById(id) {
+  const w = await httpJson(WD_ENT + id);
+  const e = w && w.entities && w.entities[id];
+  if (!e) return null;
+  let page = null, lang = 'pt';
+  for (const l of ['pt', 'en']) {
+    const link = e.sitelinks && e.sitelinks[l + 'wiki'];
+    if (!link) continue;
+    const d = await httpJson(`https://${l}.wikipedia.org/w/api.php?action=query&format=json&titles=${encodeURIComponent(link.title)}&prop=extracts|pageimages&exintro=1&explaintext=1&piprop=original&pilicense=any`);
+    const p = Object.values((d && d.query && d.query.pages) || {})[0];
+    if (!p) continue;
+    if (!page) { page = p; lang = l; } else if (!page.original && p.original) page.original = p.original;
+    if (page.original && page.extract) break;
+  }
+  return wikidataCandidate(e, page, lang);
 }
 
-const IMDB_SEARCH = `query($t:String!){ mainSearch(first:12, options:{searchTerm:$t, type:TITLE, includeAdult:false}){ edges{ node{ entity{ ... on Title {
-  id titleText{text} originalTitleText{text} releaseYear{year} titleType{id isSeries} primaryImage{url} plot{plotText{plainText}}
-} } } } } }`;
-
-async function imdbSearch(title) {
-  const d = await imdbQuery(IMDB_SEARCH, { t: title });
-  const edges = (d && d.mainSearch && d.mainSearch.edges) || [];
-  return edges.map((e) => e.node && e.node.entity).filter((t) => t && t.id).map((t) => ({
-    provider: 'imdb', id: t.id,
-    kind: t.titleType && t.titleType.isSeries ? 'tv' : 'movie',
-    typeId: t.titleType && t.titleType.id,
-    title: t.titleText && t.titleText.text,
-    originalTitle: t.originalTitleText && t.originalTitleText.text,
-    year: (t.releaseYear && t.releaseYear.year) || null,
-    poster: imdbImg(t.primaryImage && t.primaryImage.url, 600),
-    overview: (t.plot && t.plot.plotText && t.plot.plotText.plainText) || '',
-  }));
+async function wikidataByImdb(tt) {
+  const r = await httpJson(`https://www.wikidata.org/w/api.php?action=query&list=search&format=json&srlimit=1&srsearch=haswbstatement:P345=${tt}`);
+  const hit = r && r.query && r.query.search && r.query.search[0];
+  return hit ? wikidataById(hit.title) : null;
 }
 
-const IMDB_DETAILS = `query($id:ID!){ title(id:$id){
-  id titleText{text} originalTitleText{text} releaseYear{year} titleType{id isSeries}
-  plot{plotText{plainText} language{id}}
-  plots(first:6){edges{node{plotText{plainText} language{id}}}}
-  genres{genres{text}} ratingsSummary{aggregateRating} runtime{seconds}
-  countriesOfOrigin{countries{id}}
-  primaryImage{url width height}
-  images(first:40){edges{node{url width height type}}}
-  episodes{ seasons{number} }
-} }`;
+function wikidataDetails(c) {
+  return {
+    provider: 'wikidata', providerId: c.id, ids: { wikidata: c.id, imdb: c.imdbId },
+    title: c.title, originalTitle: c.originalTitle, year: c.year,
+    overview: c.overview, poster: c.poster, backdrop: null, logo: null, genres: [], runtime: null, isAnime: !!c.isAnime,
+  };
+}
 
-const IMDB_EPISODES = `query($id:ID!, $s:String!){ title(id:$id){ episodes{ episodes(first:250, filter:{includeSeasons:[$s]}){ edges{ node{
-  titleText{text} plot{plotText{plainText}} primaryImage{url} runtime{seconds} releaseDate{year month day}
-  series{displayableEpisodeNumber{displayableSeason{text} episodeNumber{text}}}
-} } } } } }`;
-
-async function translatePt(text) {
+// ---------- tradução dos textos que só existem em inglês ----------
+const trCache = new Map();
+let trBlockedUntil = 0; // o tradutor recusou: espera 6 horas em vez de insistir
+async function translate(text, to) {
   if (!text) return text;
+  const k = to + '|' + text;
+  if (trCache.has(k)) return trCache.get(k);
+  if (Date.now() < trBlockedUntil) return text;
   try {
-    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=pt-BR&dt=t&q=${encodeURIComponent(text.slice(0, 4500))}`;
+    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${to}&dt=t&q=${encodeURIComponent(text.slice(0, 4500))}`;
     const d = await httpJson(url);
-    const out = (d && d[0] || []).map((x) => x && x[0]).filter(Boolean).join('');
-    return out || text;
-  } catch (_) { return text; }
-}
-
-function pickBackdrop(images) {
-  const list = ((images && images.edges) || []).map((e) => e.node).filter((n) => n && n.url && n.width && n.height);
-  const wide = list.filter((n) => n.width / n.height >= 1.5 && n.width >= 1200);
-  const pref = wide.filter((n) => n.type === 'still_frame');
-  const pick = (pref.length ? pref : wide).sort((a, b) => b.width - a.width)[0];
-  return pick ? imdbImg(pick.url, 1920) : null;
-}
-
-async function imdbDetails(id) {
-  const d = await imdbQuery(IMDB_DETAILS, { id });
-  const t = d && d.title;
-  if (!t) return null;
-  let overview = t.plot && t.plot.plotText && t.plot.plotText.plainText || '';
-  const lang = t.plot && t.plot.language && t.plot.language.id || '';
-  if (!/^pt/i.test(lang)) {
-    // Prefere uma sinopse em português; se não houver, traduz a mais completa curta.
-    const plots = ((t.plots && t.plots.edges) || []).map((e) => e.node).filter(Boolean);
-    const pt = plots.find((p) => /^pt/i.test(p.language && p.language.id || ''));
-    if (pt) overview = pt.plotText.plainText;
-    else if (overview) overview = await translatePt(overview);
+    const out = ((d && d[0]) || []).map((x) => x && x[0]).filter(Boolean).join('') || text;
+    trCache.set(k, out);
+    return out;
+  } catch (e) {
+    if (e.status) trBlockedUntil = Date.now() + 6 * 3600e3;
+    return text;
   }
-  const genres = ((t.genres && t.genres.genres) || []).map((g) => g.text);
-  const countries = ((t.countriesOfOrigin && t.countriesOfOrigin.countries) || []).map((c) => c.id);
-  const isSeries = !!(t.titleType && t.titleType.isSeries);
-  const isAnime = genres.some((g) => /anima/i.test(g)) && countries.includes('JP');
-  const seasons = ((t.episodes && t.episodes.seasons) || []).map((s) => Number(s.number)).filter((n) => Number.isFinite(n));
-  return {
-    provider: 'imdb',
-    providerId: t.id,
-    imdbId: t.id,
-    title: t.titleText && t.titleText.text,
-    originalTitle: t.originalTitleText && t.originalTitleText.text,
-    year: (t.releaseYear && t.releaseYear.year) || null,
-    overview,
-    poster: imdbImg(t.primaryImage && t.primaryImage.url, 600),
-    backdrop: pickBackdrop(t.images),
-    logo: null,
-    genres,
-    rating: t.ratingsSummary && t.ratingsSummary.aggregateRating || null,
-    runtime: t.runtime && t.runtime.seconds ? Math.round(t.runtime.seconds / 60) : null,
-    isAnime,
-    seasonsInfo: isSeries ? seasons.map((n) => ({ season: n, name: `Temporada ${n}`, episodes: null, poster: null })) : null,
-  };
 }
-
-async function imdbEpisodes(id, seasons) {
-  const out = {};
-  for (const sn of seasons) {
-    try {
-      const d = await imdbQuery(IMDB_EPISODES, { id, s: String(sn) });
-      const edges = (d && d.title && d.title.episodes && d.title.episodes.episodes && d.title.episodes.episodes.edges) || [];
-      for (const { node: e } of edges) {
-        const num = e && e.series && e.series.displayableEpisodeNumber;
-        const s = Number(num && num.displayableSeason && num.displayableSeason.text);
-        const n = Number(num && num.episodeNumber && num.episodeNumber.text);
-        if (!Number.isFinite(s) || !Number.isFinite(n) || n <= 0) continue;
-        const rd = e.releaseDate;
-        out[`${s}x${n}`] = {
-          title: (e.titleText && e.titleText.text) || '',
-          overview: (e.plot && e.plot.plotText && e.plot.plotText.plainText) || '',
-          still: imdbImg(e.primaryImage && e.primaryImage.url, 640),
-          runtime: e.runtime && e.runtime.seconds ? Math.round(e.runtime.seconds / 60) : null,
-          airDate: rd && rd.year ? `${rd.year}-${String(rd.month || 1).padStart(2, '0')}-${String(rd.day || 1).padStart(2, '0')}` : null,
-        };
-      }
-    } catch (_) { /* temporada opcional */ }
-  }
-  return out;
-}
-
-async function imdbIdentify({ title, year, kind }) {
-  const cands = await imdbSearch(title);
-  const want = cands.filter((c) => (kind === 'movie' ? c.kind === 'movie' && c.typeId !== 'tvEpisode' : c.kind === 'tv'));
-  const best = pickBest(want.length ? want : cands, title, year, (c) => [c.title, c.originalTitle], (c) => c.year);
-  if (!best) return null;
-  return best;
-}
+const translatePt = (t) => translate(t, 'pt-BR');
 
 // ---------- Orquestração ----------
+const SOURCE_NAME = { 'api.tvmaze.com': 'TVmaze', 'graphql.anilist.co': 'AniList', 'api.themoviedb.org': 'TMDB', 'pt.wikipedia.org': 'Wikipédia', 'en.wikipedia.org': 'Wikipédia', 'www.wikidata.org': 'Wikidata' };
+const isNet = (e) => !e.status && /fetch|network|timeout|abort|ENOTFOUND|ECONN/i.test(String(e && (e.message || e)));
+
+function publicCandidate(c, ev) {
+  return {
+    provider: c.provider, id: c.id, kind: c.kind, title: c.title, originalTitle: c.originalTitle || null, year: c.year, poster: c.poster,
+    overview: (c.overview || '').slice(0, 300), imdbId: c.imdbId || null,
+    pros: ev ? ev.pros : [], cons: ev ? ev.cons : [], score: ev ? ev.score : 0,
+  };
+}
+
 class MetadataService {
   constructor(getSettings) {
     this.getSettings = getSettings;
+    this.issues = new Map(); // fonte -> motivo da última falha
   }
 
   _tmdb() {
@@ -520,135 +463,249 @@ class MetadataService {
     return key ? { key, lang: (s.metadata && s.metadata.language) || 'pt-BR' } : null;
   }
 
-  /**
-   * Identifica uma mídia. kind: 'movie' | 'tv'; animeHint: boolean.
-   * Retorna { meta, episodes } ou null.
-   */
-  async identify({ title, year, kind, animeHint, seasons = [1] }) {
-    const tmdb = this._tmdb();
-    const errors = [];
+  hasTmdb() { return !!this._tmdb(); }
+
+  // Testa a chave antes de salvar (assim um erro de digitação aparece na hora).
+  async testTmdb(key) {
+    try { return !!(await tmdbFetch(String(key).trim(), '/configuration', 'pt-BR')); } catch (e) {
+      if (e.status === 401) return false;
+      throw e;
+    }
+  }
+
+  // Executa uma consulta sem derrubar as outras, mas guardando a falha para mostrar na tela.
+  async _try(fn, errors, fallback) {
     try {
-      const best = await imdbIdentify({ title, year, kind });
-      if (best) {
-        const meta = await imdbDetails(best.id);
-        if (meta && (meta.poster || meta.overview)) {
-          const eps = meta.seasonsInfo && seasons.length ? await imdbEpisodes(meta.providerId, seasons) : {};
-          return { meta, episodes: eps };
-        }
-      }
-    } catch (e) { errors.push(e); }
-    if (tmdb) {
-      try {
-        const cands = await tmdbSearch(tmdb.key, tmdb.lang, kind, title, year);
-        const best = pickBest(cands, title, year, (c) => [c.title, c.originalTitle], (c) => c.year);
-        if (best) {
-          const meta = await tmdbDetails(tmdb.key, tmdb.lang, best);
-          if (meta) {
-            let episodes = {};
-            if (kind === 'tv') episodes = await tmdbEpisodes(tmdb.key, tmdb.lang, meta.providerId, seasons).catch(() => ({}));
-            return { meta, episodes };
-          }
-        }
-      } catch (e) { errors.push(e); }
+      const r = await fn();
+      return r;
+    } catch (e) {
+      const name = SOURCE_NAME[e.host] || null;
+      if (name) this.issues.set(name, e.status === 401 ? 'chave inválida' : e.status === 403 ? 'bloqueou o acesso' : e.status === 429 ? 'muitos pedidos, tente mais tarde' : `erro ${e.status}`);
+      if (errors) errors.push(e);
+      return fallback;
     }
-    const order = kind === 'movie'
-      ? (animeHint ? ['anilist', 'itunes'] : ['itunes', 'anilist'])
-      : (animeHint ? ['anilist', 'tvmaze'] : ['tvmaze', 'anilist']);
-    for (const p of order) {
-      try {
-        const r = await this._identifyWith(p, { title, year, kind });
-        if (r) return r;
-      } catch (e) { errors.push(e); }
-    }
-    if (errors.length && errors.every((e) => /fetch|network|timeout|abort|ENOTFOUND|ECONN/i.test(String(e && (e.message || e))))) {
-      const err = new Error('offline');
-      err.offline = true;
-      throw err;
-    }
-    return null;
   }
 
-  async _identifyWith(provider, { title, year, kind }) {
-    if (provider === 'anilist') {
-      const cands = await anilistSearch(title);
-      const filtered = cands.filter((c) => (kind === 'movie' ? c.kind === 'movie' : c.kind !== 'movie'));
-      const best = pickBest(filtered.length ? filtered : cands, title, year, (c) => c.altTitles, (c) => c.year);
-      if (!best) return null;
-      const meta = anilistDetails(best);
-      return { meta, episodes: meta.episodesMeta || {} };
-    }
-    if (provider === 'tvmaze') {
-      const cands = await tvmazeSearch(title);
-      const best = pickBest(cands, title, year, (c) => [c.title], (c) => c.year);
-      if (!best) return null;
-      const meta = await tvmazeDetails(best);
-      return { meta, episodes: meta.episodesMeta || {} };
-    }
-    if (provider === 'itunes') {
-      const cands = await itunesSearch(title);
-      const best = pickBest(cands, title, year, (c) => [c.title], (c) => c.year);
-      if (!best) return null;
-      return { meta: itunesDetails(best), episodes: {} };
-    }
-    return null;
-  }
-
-  // Busca manual (tela "Corrigir identificação").
-  async searchCandidates(query, kind) {
+  async _collect(title, { kind, year, animeHint }, errors, seen) {
     const tmdb = this._tmdb();
-    const out = [];
-    const tasks = [];
-    tasks.push(imdbSearch(query).then((l) => {
-      const want = l.filter((c) => (kind === 'movie' ? c.kind === 'movie' : c.kind === 'tv'));
-      return want.length ? want : l;
-    }).catch(() => []));
-    if (tmdb) tasks.push(tmdbSearch(tmdb.key, tmdb.lang, kind, query).catch(() => []));
-    if (kind === 'movie') tasks.push(itunesSearch(query).catch(() => []));
-    else tasks.push(tvmazeSearch(query).catch(() => []));
-    tasks.push(anilistSearch(query).catch(() => []));
-    const lists = await Promise.all(tasks);
-    for (const l of lists) for (const c of l.slice(0, 8)) {
-      out.push({ provider: c.provider, id: c.id, kind: c.kind, title: c.title, year: c.year, poster: c.poster, overview: (c.overview || '').slice(0, 300) });
+    const jobs = [];
+    const add = (list, evidence) => Promise.all(list.filter((c) => { const k = c.provider + c.id; if (seen.has(k)) return false; seen.add(k); return true; })
+      .map((c) => (evidence ? this._try(() => evidence(c), errors, c) : c)));
+    if (tmdb) {
+      jobs.push(this._try(async () => add((await tmdbSearch(tmdb.key, tmdb.lang, kind, title)).slice(0, 6), (c) => tmdbEvidence(tmdb.key, tmdb.lang, c)), errors, []));
+      if (kind === 'movie' && year) jobs.push(this._try(async () => add((await tmdbSearch(tmdb.key, tmdb.lang, kind, title, year)).slice(0, 4), (c) => tmdbEvidence(tmdb.key, tmdb.lang, c)), errors, []));
+    }
+    if (kind === 'tv') jobs.push(this._try(async () => add((await tvmazeSearch(title)).slice(0, 5), tvmazeEvidence), errors, []));
+    if (kind === 'movie' && !tmdb) {
+      jobs.push(this._try(async () => {
+        const pt = await wikiSearch('pt', title, year);
+        const l = pt.length ? pt : await wikiSearch('en', title, year);
+        return add(l);
+      }, errors, []));
+    }
+    if (animeHint || kind === 'tv') {
+      jobs.push(this._try(async () => add((await anilistSearch(title)).filter((c) => (kind === 'movie') === (c.kind === 'movie')).slice(0, 5)), errors, []));
+    }
+    return (await Promise.all(jobs)).flat();
+  }
+
+  /**
+   * Identifica uma mídia reunindo provas de todas as fontes.
+   * q: { title, folderTitle, year, kind, animeHint, seasons: { n: { max, count, year } }, absolute }
+   * Retorna { status: 'ok', meta, episodes, evidence } | { status: 'doubt', candidates } | { status: 'none' }
+   */
+  async identify(q) {
+    const errors = [];
+    const seen = new Set();
+    const query = { titles: [{ t: q.title, src: 'file' }], year: q.year || null, seasons: q.seasons || {}, kind: q.kind, absolute: !!q.absolute };
+    let cands = await this._collect(q.title, q, errors, seen);
+    let r = decide(query, cands);
+    const more = async (t, src) => {
+      if (r.status === 'ok' || !t || query.titles.some((x) => strictTitle(x.t) === strictTitle(t))) return;
+      query.titles.push({ t, src });
+      cands = cands.concat(await this._collect(t, q, errors, seen));
+      r = decide(query, cands);
+    };
+    // "A Origem" também pode estar cadastrada como "Origem".
+    if (/^(the|a|an|o|os|as)\s+\S/i.test(q.title)) {
+      const bare = q.title.replace(/^(the|a|an|o|os|as)\s+/i, '');
+      if (r.status !== 'ok') { cands = cands.concat(await this._collect(bare, q, errors, seen)); r = decide(query, cands); }
+    }
+    if (q.folderTitle && folderIsRelated(q.title, q.folderTitle)) await more(q.folderTitle, 'folder');
+    // Nome em português sem registro nas fontes: procura pela tradução (exige outra prova junto).
+    if (r.status !== 'ok') {
+      const en = await translate(q.title, 'en');
+      if (en && strictTitle(en) !== strictTitle(q.title)) await more(en, 'translated');
+    }
+    if (r.status === 'ok') {
+      const full = await this._details(r.best, q, errors);
+      if (full) return { status: 'ok', ...full, evidence: r.best.ev.pros };
+    }
+    if (errors.length && !cands.length && errors.every(isNet)) throw Object.assign(new Error('offline'), { offline: true });
+    if (r.works.length) {
+      return { status: 'doubt', candidates: r.works.slice(0, 6).map((w) => publicCandidate(w.cand, w.ev)) };
+    }
+    if (errors.length && !cands.length) throw errors[0];
+    return { status: 'none' };
+  }
+
+  // Monta as informações finais a partir da obra escolhida.
+  async _details(work, q, errors) {
+    const members = work.members.filter((m) => !m.ev.veto).map((m) => m.cand);
+    const by = (p) => members.find((c) => c.provider === p);
+    const imdbId = (members.find((c) => c.imdbId) || {}).imdbId || null;
+    const tmdb = this._tmdb();
+    let tm = by('tmdb');
+    if (tmdb && !tm && imdbId) tm = await this._try(() => tmdbByImdb(tmdb.key, tmdb.lang, imdbId), errors, null);
+    let out = null;
+    if (tmdb && tm) out = await this._try(() => this._load('tmdb', tm, q), errors, null);
+    if (!out && by('anilist') && (q.animeHint || !by('tvmaze'))) out = await this._load('anilist', by('anilist'), q);
+    if (!out && by('tvmaze')) out = await this._try(() => this._load('tvmaze', by('tvmaze'), q), errors, null);
+    if (!out && by('wikidata')) out = await this._load('wikidata', by('wikidata'), q);
+    if (!out) return null;
+    const ids = {};
+    for (const m of members) ids[m.provider] = m.id;
+    out.meta.ids = { ...ids, ...out.meta.ids, imdb: (out.meta.ids && out.meta.ids.imdb) || imdbId };
+    // Nome em português confirmado pela tradução: mantém o do arquivo, que é o que a pessoa conhece.
+    const hit = work.ev.hit;
+    if (hit && (hit.src === 'translated' || (hit.src === 'folder' && strictTitle(hit.q) !== strictTitle(q.title))) && !members.some((c) => (c.akas || []).some((a) => a.country === 'BR')) && out.meta.provider !== 'tmdb') {
+      out.meta.originalTitle = out.meta.originalTitle || out.meta.title;
+      out.meta.title = q.title;
     }
     return out;
   }
 
-  // Aplica uma escolha manual (provider + id).
-  async fetchById(provider, id, kind, seasons = [1]) {
-    if (provider === 'imdb') {
-      const meta = await imdbDetails(String(id));
+  async _load(provider, c, q = {}) {
+    let meta, episodes = {};
+    const owned = q.seasons ? Object.keys(q.seasons).map(Number) : [1];
+    if (provider === 'tmdb') {
+      const t = this._tmdb();
+      meta = await tmdbDetails(t.key, t.lang, c);
       if (!meta) return null;
-      const episodes = meta.seasonsInfo && seasons.length ? await imdbEpisodes(meta.providerId, seasons) : {};
-      return { meta, episodes };
+      if (c.kind !== 'movie') episodes = await this._try(() => tmdbEpisodes(t.key, t.lang, meta.providerId, owned), null, {});
+    } else if (provider === 'anilist') {
+      meta = anilistDetails(c);
+      episodes = meta.episodesMeta || {};
+      // Cada temporada tem página própria: os episódios valem para a temporada do arquivo (ex.: "S00").
+      if (owned.length === 1 && owned[0] !== 1) episodes = Object.fromEntries(Object.entries(episodes).map(([k, v]) => [k.replace(/^1x/, owned[0] + 'x'), v]));
+      await this._linkAnime(meta, c);
+    } else if (provider === 'tvmaze') {
+      meta = await tvmazeDetails(c);
+      episodes = meta.episodesMeta || {};
+    } else if (provider === 'wikidata') {
+      meta = wikidataDetails(c);
+      if (c.overviewLang === 'pt') meta.overviewPt = true;
+    }
+    delete meta.episodesMeta;
+    if (provider !== 'tmdb') await this._translateTexts(meta);
+    return { meta, episodes };
+  }
+
+  // O AniList não informa o código do IMDb. Liga pela série no TVmaze, só com nome idêntico.
+  async _linkAnime(meta, c) {
+    const base = (t) => String(t || '').replace(/\s*[:\-–]?\s*(?:season|part|cour)\s*\d+.*$/i, '').replace(/\s+(?:II|III|IV|V|VI|\d)\b(?=\s*(?:[:\-–]|$))/, '').trim();
+    const names = [...new Set([c.title, ...(c.akas || []).map((a) => a.name)].map(base).filter((n) => n && /[a-z]/i.test(n)))].slice(0, 2);
+    for (const n of names) {
+      const list = await this._try(() => tvmazeSearch(n), null, []);
+      for (const s of list.slice(0, 2)) {
+        const full = await this._try(() => tvmazeEvidence(s), null, null);
+        if (!full || !full.imdbId || !full.isAnime) continue;
+        if (c.year && full.year && full.year > c.year) continue;
+        const same = [full.title, ...full.akas.map((a) => a.name)].some((t) => names.some((x) => strictTitle(x) === strictTitle(t)));
+        if (!same) continue;
+        meta.ids.imdb = full.imdbId;
+        meta.ids.tvmaze = full.id;
+        const br = full.akas.find((a) => a.country === 'BR');
+        if (br) meta.brTitle = br.name;
+        return;
+      }
+    }
+  }
+
+  // Só a sinopse principal: traduzir dezenas de episódios faria o tradutor gratuito recusar os pedidos.
+  async _translateTexts(meta) {
+    const lang = this.getSettings().metadata.language || 'pt-BR';
+    if (!/^pt/i.test(lang) || !meta.overview || meta.overviewPt) return;
+    const pt = await translatePt(meta.overview);
+    if (pt !== meta.overview) { meta.overview = pt; meta.translated = true; } else meta.needsTranslation = true;
+  }
+
+  // Tenta de novo a tradução que ficou pendente. Devolve true se mudou.
+  async retryTranslation(meta) {
+    if (!meta || !meta.needsTranslation || Date.now() < trBlockedUntil) return false;
+    delete meta.needsTranslation;
+    await this._translateTexts(meta);
+    return !!meta.translated;
+  }
+
+  // Busca manual (tela "Corrigir identificação"). Aceita também o link ou código do IMDb.
+  async searchCandidates(text, kind, item) {
+    const tt = (String(text).match(/tt\d{6,}/) || [])[0];
+    if (tt) return this._byImdb(tt);
+    const errors = [];
+    const q = { title: text, kind, year: null, animeHint: true };
+    const seen = new Set();
+    let list = await this._collect(text, q, errors, seen);
+    const translated = list.length < 3 ? await translate(text, 'en') : null;
+    if (translated && strictTitle(translated) !== strictTitle(text)) list = list.concat(await this._collect(translated, q, errors, seen));
+    if (!list.length && errors.length) throw new Error('As fontes não responderam: ' + [...this.issues].map(([k, v]) => `${k} (${v})`).join(', '));
+    const query = { titles: [{ t: text, src: 'file' }], year: (item && item.year) || null, seasons: (item && item.seasons) || {}, kind, absolute: !!(item && item.absolute) };
+    if (translated) query.titles.push({ t: translated, src: 'translated' });
+    return decideAll(query, list);
+  }
+
+  async _byImdb(tt) {
+    const out = [];
+    const tmdb = this._tmdb();
+    if (tmdb) {
+      const f = await this._try(() => tmdbByImdb(tmdb.key, tmdb.lang, tt), null, null);
+      const d = f && await this._try(() => tmdbDetails(tmdb.key, tmdb.lang, f), null, null);
+      if (d) out.push({ provider: 'tmdb', id: f.id, kind: f.kind, title: d.title, originalTitle: d.originalTitle, year: d.year, poster: d.poster, overview: d.overview, imdbId: tt });
+    }
+    if (!out.length) {
+      const s = await this._try(() => tvmazeByImdb(tt), null, null);
+      if (s) out.push({ ...s, imdbId: tt });
+    }
+    if (!out.length) {
+      const w = await this._try(() => wikidataByImdb(tt), null, null);
+      if (w) out.push(w);
+    }
+    return out.map((c) => publicCandidate(c, { pros: [`Código ${tt} do IMDb`], cons: [], score: 1 }));
+  }
+
+  // Aplica uma escolha manual (provider + id).
+  async fetchById(provider, id, kind, q = {}) {
+    if (provider === 'imdb') { // escolhas feitas nas versões antigas
+      const c = (await this._byImdb(String(id)))[0];
+      return c ? this.fetchById(c.provider, c.id, c.kind, q) : null;
     }
     if (provider === 'tmdb') {
-      const tmdb = this._tmdb();
-      if (!tmdb) throw new Error('Chave do TMDB não configurada.');
-      const meta = await tmdbDetails(tmdb.key, tmdb.lang, { id, kind });
-      if (!meta) return null;
-      const episodes = kind === 'movie' ? {} : await tmdbEpisodes(tmdb.key, tmdb.lang, meta.providerId, seasons).catch(() => ({}));
-      return { meta, episodes };
+      if (!this._tmdb()) throw new Error('Chave do TMDB não configurada.');
+      return this._load('tmdb', { id, kind }, q);
     }
-    if (provider === 'anilist') {
-      const media = await anilistQuery({ id: Number(id) });
-      if (!media[0]) return null;
-      const meta = anilistDetails(anilistToCandidate(media[0]));
-      return { meta, episodes: meta.episodesMeta || {} };
+    let c = null;
+    if (provider === 'anilist') { const m = await anilistQuery({ id: Number(id) }); c = m[0] ? anilistToCandidate(m[0]) : null; }
+    if (provider === 'tvmaze') c = await tvmazeEvidence({ provider, id, kind: 'tv' });
+    if (provider === 'tvmaze' && c && !c.raw) c = null;
+    if (provider === 'wikidata') c = await wikidataById(id);
+    if (!c) return null;
+    if (provider === 'tvmaze') c.year = yearOf(c.raw.premiered);
+    // Com a chave do TMDB, usa os textos e imagens em português da mesma obra (ligada pelo código do IMDb).
+    if (this._tmdb() && c.imdbId) {
+      const t = this._tmdb();
+      const f = await this._try(() => tmdbByImdb(t.key, t.lang, c.imdbId), null, null);
+      const r = f && await this._try(() => this._load('tmdb', f, q), null, null);
+      if (r) { r.meta.ids = { ...r.meta.ids, [provider]: c.id, imdb: r.meta.ids.imdb || c.imdbId }; return r; }
     }
-    if (provider === 'tvmaze') {
-      const show = await httpJson(`https://api.tvmaze.com/shows/${id}`);
-      if (!show) return null;
-      const meta = await tvmazeDetails({ raw: show, year: Number(String(show.premiered || '').slice(0, 4)) || null });
-      return { meta, episodes: meta.episodesMeta || {} };
-    }
-    if (provider === 'itunes') {
-      const d = await httpJson(`https://itunes.apple.com/lookup?id=${id}&country=BR&lang=pt_br`);
-      const r = d && d.results && d.results[0];
-      if (!r) return null;
-      return { meta: itunesDetails({ raw: r, year: Number(String(r.releaseDate || '').slice(0, 4)) || null }), episodes: {} };
-    }
-    return null;
+    return this._load(provider, c, q);
   }
 }
 
-module.exports = { MetadataService, similarity, pickBest, stripHtml, itunesArt, httpJson };
+// Ordena os resultados da busca manual com as provas de cada um (sem esconder os improváveis).
+function decideAll(query, list) {
+  return list.map((c) => ({ c, ev: evaluate(query, c) }))
+    .sort((a, b) => (a.ev.veto - b.ev.veto) || b.ev.score - a.ev.score)
+    .slice(0, 18).map(({ c, ev }) => publicCandidate(c, ev));
+}
+
+module.exports = { MetadataService, stripHtml, httpJson, genrePt };

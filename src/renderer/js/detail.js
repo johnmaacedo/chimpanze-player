@@ -3,6 +3,7 @@
 (function (App) {
   const { h, icon } = App;
 
+  const PROVIDER = { imdb: 'IMDb', tmdb: 'TMDB', anilist: 'AniList', tvmaze: 'TVmaze', itunes: 'Apple TV / iTunes', wikidata: 'Wikipédia' };
   let current = null; // { id, season }
 
   App.openDetail = function (id, opts = {}) {
@@ -58,7 +59,8 @@
       const seasons = [...new Set(item.episodes.map((e) => e.season))];
       parts.push(h('span', null, seasons.length > 1 ? `${seasons.length} temporadas` : `${item.episodes.length} episódio${item.episodes.length > 1 ? 's' : ''}`));
     } else if (m.runtime) parts.push(h('span', null, App.fmtDuration(m.runtime)));
-    if (m.rating) parts.push(h('span', { class: 'rating' }, `★ ${String(m.rating).replace('.', ',')}`));
+    const imdb = App.imdbBadge(item, true);
+    if (imdb) parts.push(imdb);
     if (m.contentRating) parts.push(h('span', { class: 'chip' }, m.contentRating));
     parts.forEach((p, i) => { if (i) metaLine.append(h('span', { class: 'dot' })); metaLine.append(p); });
     if ((m.genres || []).length) metaLine.append(h('span', { class: 'dot' }), h('span', null, m.genres.slice(0, 3).join(', ')));
@@ -83,7 +85,7 @@
 
     const poster = a.poster ? h('img', { class: 'detail-poster', src: a.poster, alt: '', onerror: (e) => e.target.remove() }) : null;
 
-    const statusNote = item.metaStatus === 'notfound' || item.metaStatus === 'error'
+    const statusNote = item.metaStatus === 'doubt' ? doubtBox(item) : item.metaStatus === 'notfound' || item.metaStatus === 'error'
       ? h('div', { class: 'status-note' }, icon('info'), item.metaStatus === 'error' ? 'Não consegui buscar as informações (sem internet?).' : 'Não encontrei este título automaticamente.',
         h('button', { class: 'btn btn-xs btn-ghost', onclick: () => fixMatch(item) }, 'Buscar na internet'),
         h('button', { class: 'btn btn-xs btn-ghost', onclick: () => App.manualRegister(item) }, 'Cadastrar manualmente'))
@@ -99,6 +101,33 @@
 
     const closeBtn = h('button', { class: 'btn btn-ghost btn-round detail-close', title: 'Voltar (Esc)', onclick: App.closeDetail }, icon('back'));
     layer.replaceChildren(closeBtn, hero, body);
+  }
+
+  // Na dúvida o app não aplica nada: mostra os candidatos com as provas de cada um.
+  function doubtBox(item) {
+    const box = h('div', { class: 'doubt' }, h('div', { class: 'doubt-t' }, 'Qual destas é a certa?'),
+      h('p', null, `Encontrei mais de uma possibilidade para “${item.title}” e preferi não arriscar.`));
+    const list = h('div', { class: 'doubt-list' });
+    for (const c of (item.candidates || []).slice(0, 4)) list.append(candidateCard(c, () => applyCandidate(item, c, item.kind)));
+    box.append(list, h('button', { class: 'btn btn-xs btn-ghost', onclick: () => fixMatch(item) }, icon('search'), 'Nenhuma destas'));
+    return box;
+  }
+
+  function candidateCard(c, onpick) {
+    const img = c.poster ? h('img', { class: 'mp', src: App.remoteImg(c.poster), alt: '', onerror: (e) => { e.target.replaceWith(h('div', { class: 'mp' })); } }) : h('div', { class: 'mp' });
+    const proof = [...(c.pros || []).slice(0, 2).map((t) => h('li', { class: 'pro' }, t)), ...(c.cons || []).slice(0, 2).map((t) => h('li', { class: 'con' }, t))];
+    return h('button', { class: 'match', title: c.overview || '', onclick: onpick }, img,
+      h('div', { class: 'mt' }, c.title),
+      h('div', { class: 'my' }, [c.year, c.originalTitle && c.originalTitle !== c.title ? c.originalTitle : null].filter(Boolean).join(' · '), h('span', { class: 'prov' }, PROVIDER[c.provider] || c.provider)),
+      proof.length ? h('ul', { class: 'proof' }, proof) : null);
+  }
+
+  async function applyCandidate(item, c, kindOverride) {
+    try {
+      await window.chimp.library.applyMatch(item.id, { provider: c.provider, id: c.id, kind: c.kind, kindOverride });
+      App.toast('Identificação atualizada.', 'ok');
+      return true;
+    } catch (err) { App.toast(err.message, 'error'); return false; }
   }
 
   function watchedButton(item) {
@@ -196,7 +225,9 @@
       facts.push(['Arquivo', `${item.files[0].name} · ${App.fmtBytes(item.files[0].size)}`]);
     }
     facts.push(['Pasta', item.dir]);
-    if (m.provider) facts.push(['Informações de', { imdb: 'IMDb', tmdb: 'TMDB', anilist: 'AniList', tvmaze: 'TVmaze', itunes: 'Apple TV / iTunes' }[m.provider] || m.provider]);
+    if (m.provider) facts.push(['Informações de', (PROVIDER[m.provider] || m.provider) + (m.translated ? ' (sinopse traduzida automaticamente)' : '')]);
+    if ((item.evidence || []).length) facts.push(['Por que é este título', item.evidence.join(' · ')]);
+    if (m.imdb && !m.imdb.rating) facts.push(['Nota do IMDb', 'Este título ainda não tem nota no IMDb']);
     return h('div', { class: 'facts' }, facts.map(([k, v]) => h('div', { class: 'fact' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, v))));
   }
 
@@ -238,7 +269,7 @@
   function fixMatch(item, opts = {}) {
     let kind = item.type === 'movie' ? 'movie' : 'tv';
     let showAs = item.kind;
-    const input = h('input', { class: 'input', value: App.titleOf(item), placeholder: 'Nome do título' });
+    const input = h('input', { class: 'input', value: App.titleOf(item), placeholder: 'Nome do título ou link do IMDb' });
     const results = h('div', { class: 'match-grid' });
     const status = h('div', { class: 'hint', style: { marginTop: '10px' } });
     async function search() {
@@ -247,22 +278,13 @@
       results.replaceChildren();
       status.replaceChildren(h('span', { class: 'spinner', style: { display: 'inline-block', verticalAlign: 'middle', marginRight: '8px' } }), 'Buscando…');
       try {
-        const list = await window.chimp.library.search(q, kind);
-        status.textContent = list.length ? 'Clique no título correto:' : 'Nada encontrado. Tente outro nome (em inglês ou no idioma original costuma funcionar melhor).';
+        const list = await window.chimp.library.search(q, kind, item.id);
+        status.textContent = list.length ? 'Clique no título correto (os mais prováveis vêm primeiro):' : 'Nada encontrado. Tente o nome original ou cole aqui o link da página do título no IMDb.';
         for (const c of list) {
-          const img = c.poster ? h('img', { class: 'mp', src: App.remoteImg(c.poster), alt: '', onerror: (e) => { e.target.replaceWith(h('div', { class: 'mp' })); } }) : h('div', { class: 'mp' });
-          results.append(h('div', {
-            class: 'match', title: c.overview || '',
-            onclick: async () => {
-              status.replaceChildren(h('span', { class: 'spinner', style: { display: 'inline-block', verticalAlign: 'middle', marginRight: '8px' } }), 'Aplicando…');
-              try {
-                await window.chimp.library.applyMatch(item.id, { provider: c.provider, id: c.id, kind: c.kind, kindOverride: showAs });
-                App.toast('Identificação atualizada.', 'ok');
-                dlg.close();
-                if (opts.onDone) opts.onDone();
-              } catch (err) { status.textContent = err.message; }
-            },
-          }, img, h('div', { class: 'mt' }, c.title), h('div', { class: 'my' }, c.year ? String(c.year) : '', h('span', { class: 'prov' }, c.provider))));
+          results.append(candidateCard(c, async () => {
+            status.replaceChildren(h('span', { class: 'spinner', style: { display: 'inline-block', verticalAlign: 'middle', marginRight: '8px' } }), 'Aplicando…');
+            if (await applyCandidate(item, c, showAs)) { dlg.close(); if (opts.onDone) opts.onDone(); } else status.textContent = 'Não foi possível aplicar. Tente de novo.';
+          }));
         }
       } catch (err) { status.textContent = err.message; }
     }
@@ -350,7 +372,7 @@
     const a = App.art(item);
     const found = item.metaStatus === 'ok' || item.metaStatus === 'manual';
     let kind = item.kind;
-    const providerName = { imdb: 'IMDb', tmdb: 'TMDB', anilist: 'AniList', tvmaze: 'TVmaze', itunes: 'Apple TV / iTunes' }[m.provider] || '';
+    const providerName = PROVIDER[m.provider] || '';
     const posterEl = a.poster ? h('img', { src: a.poster, alt: '', style: { width: '150px', aspectRatio: '2/3', objectFit: 'cover', borderRadius: '10px', flex: 'none', background: 'var(--surface-2)' } })
       : h('div', { style: { width: '150px', aspectRatio: '2/3', borderRadius: '10px', flex: 'none', background: 'var(--surface-2)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-3)', fontSize: '12px', textAlign: 'center', padding: '10px' } }, 'Sem capa');
     const close = () => { setTimeout(nextConfirm, 200); };

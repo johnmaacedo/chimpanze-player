@@ -97,6 +97,21 @@ window.App = window.App || {};
   function titleOf(item) { return item.customTitle || (item.meta && item.meta.title) || item.title; }
   function yearOf(item) { return item.customYear || (item.meta && item.meta.year) || item.year || null; }
 
+  // Nota do IMDb: só aparece quando veio do arquivo oficial, pelo código do título.
+  function imdbOf(item) { const r = item.meta && item.meta.imdb; return r && r.rating ? r : null; }
+  function fmtVotes(n) {
+    if (n >= 1e6) return `${(n / 1e6).toFixed(1).replace('.', ',')} mi de votos`;
+    if (n >= 1000) return `${Math.round(n / 1000)} mil votos`;
+    return `${n} votos`;
+  }
+  function imdbBadge(item, full) {
+    const r = imdbOf(item);
+    if (!r) return null;
+    const when = r.date ? ` · atualizada em ${new Date(r.date).toLocaleDateString('pt-BR')}` : '';
+    return h('button', { class: 'imdb', title: `${r.votes.toLocaleString('pt-BR')} votos no IMDb${when}. Clique para abrir a página.`, onclick: (e) => { e.stopPropagation(); window.chimp.shell.open(`https://www.imdb.com/title/${r.id}/`); } },
+      h('b', null, 'IMDb'), h('span', null, r.rating.toFixed(1).replace('.', ',')), full ? h('small', null, fmtVotes(r.votes)) : null);
+  }
+
   const KIND_LABEL = { movie: 'Filme', series: 'Série', anime: 'Anime' };
 
   function fmtTime(sec) {
@@ -149,5 +164,5 @@ window.App = window.App || {};
     return img;
   }
 
-  Object.assign(App, { h, icon, b64url, remoteImg, localImg, thumbImg, art, titleOf, yearOf, KIND_LABEL, fmtTime, fmtDuration, fmtBytes, fmtSpeed, fmtEta, epLabel, debounce, norm, lazyImg });
+  Object.assign(App, { imdbOf, imdbBadge, fmtVotes, h, icon, b64url, remoteImg, localImg, thumbImg, art, titleOf, yearOf, KIND_LABEL, fmtTime, fmtDuration, fmtBytes, fmtSpeed, fmtEta, epLabel, debounce, norm, lazyImg });
 })(window.App);
